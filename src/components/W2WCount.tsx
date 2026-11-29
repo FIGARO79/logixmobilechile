@@ -1169,13 +1169,50 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 Vibration.vibrate([0, 150, 100, 150]);
                 if (!isNetworkDrop) {
                     Alert.alert(
-                        'Aviso',
-                        'Ítem no hallado en catálogo local. Admitido como hallazgo W2W.'
+                        'Ítem No Encontrado en Maestros',
+                        `El código "${code}" no existe en el 250 ni en el Maestro WMS.\n\nVerifica que no sea un error de escaneo. ¿Deseas registrarlo como ítem no catalogado?`,
+                        [
+                            {
+                                text: 'Cancelar / Corregir',
+                                style: 'cancel',
+                                onPress: () => {
+                                    setItemCode('');
+                                    setDescription('N/A');
+                                    setBinSys('N/A');
+                                    setItemData(null);
+                                    setTimeout(
+                                        () => itemInputRef.current?.focus(),
+                                        80
+                                    );
+                                },
+                            },
+                            {
+                                text: 'Confirmar Registro',
+                                onPress: () => {
+                                    const desc =
+                                        'HALLAZGO (SIN REGISTRO EN MAESTRO)';
+                                    setItemData({
+                                        item_code: code,
+                                        description: desc,
+                                        bin_location: 'N/A',
+                                        system_qty: 0,
+                                        in_master: false,
+                                        in_wms_master: false,
+                                    });
+                                    setDescription(desc);
+                                    setBinSys('N/A');
+                                    setTimeout(
+                                        () => qtyInputRef.current?.focus(),
+                                        80
+                                    );
+                                },
+                            },
+                        ],
+                        { cancelable: false }
                     );
+                    return;
                 }
-                const fallbackDesc = isNetworkDrop
-                    ? 'SIN RED (VERIFICAR AL SINCRONIZAR)'
-                    : 'HALLAZGO (SIN REGISTRO EN MAESTRO)';
+                const fallbackDesc = 'SIN RED (VERIFICAR AL SINCRONIZAR)';
                 resolvedDesc = fallbackDesc;
                 resolvedBinSys = 'N/A';
                 setItemData({
@@ -2554,7 +2591,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                             <Text style={styles.tagText}>
                                                 {itemData.in_master !== false
                                                     ? 'CATALOGADO'
-                                                    : 'HALLAZGO'}
+                                                    : itemData.in_wms_master
+                                                    ? 'HALLAZGO WMS (SALDO 0)'
+                                                    : 'NO CATALOGADO'}
                                             </Text>
                                         </View>
                                     </View>
