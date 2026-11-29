@@ -1,6 +1,6 @@
 {
   "name": "LogixMobile",
-  "version": "2.2.14",
+  "version": "2.2.15",
   "private": true,
   "scripts": {
     "android": "react-native run-android",
