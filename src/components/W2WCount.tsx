@@ -123,6 +123,65 @@ const getCountedMapKey = (stk: string) => `w2w_counted_map_${stk}`;
 const getRecentCountsKey = (stk: string) => `w2w_recent_counts_${stk}`;
 const buildCountKey = (loc: string, code: string) =>
     `${loc.trim().toUpperCase()}::${code.trim().toUpperCase()}`;
+const getRecountListKey = (stk: string) => `w2w_recount_list_${stk}`;
+const getRecountLocalMarksKey = (stk: string) => `w2w_recount_marks_${stk}`;
+
+// Identifica un ítem de la lista de reconteo por (BIN sistema + SKU),
+// ya que un mismo SKU puede aparecer en más de un BIN.
+const buildRecountItemKey = (binLocation: string | undefined, code: string) =>
+    buildCountKey(
+        binLocation && binLocation.trim() ? binLocation : 'N/A',
+        code
+    );
+
+interface CachedRecountList {
+    stage: number;
+    items: W2WItemData[];
+}
+
+// Reconteos registrados en el dispositivo que el servidor aún no refleja
+// (encolados offline o guardados antes de refrescar la lista).
+interface LocalRecountMark {
+    qty: number;
+    stage: number;
+}
+
+const sortRecountItems = (items: W2WItemData[]): W2WItemData[] =>
+    [...items].sort((a, b) => {
+        const recA = Boolean(a.is_recounted);
+        const recB = Boolean(b.is_recounted);
+        if (recA !== recB) return recA ? 1 : -1;
+        const locA = (a.bin_location || '').trim().toUpperCase();
+        const locB = (b.bin_location || '').trim().toUpperCase();
+        const emptyA = !locA || locA === 'N/A';
+        const emptyB = !locB || locB === 'N/A';
+        if (emptyA !== emptyB) return emptyA ? 1 : -1;
+        const cmp = locA.localeCompare(locB, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+        });
+        if (cmp !== 0) return cmp;
+        return (a.item_code || '').localeCompare(b.item_code || '');
+    });
+
+// Aplica las marcas locales sobre la lista del servidor. Las marcas que el
+// servidor ya refleja (is_recounted) se descartan.
+const applyLocalRecountMarks = (
+    items: W2WItemData[],
+    marks: Record<string, LocalRecountMark>,
+    currentStage: number
+): { items: W2WItemData[]; marks: Record<string, LocalRecountMark> } => {
+    const remaining: Record<string, LocalRecountMark> = {};
+    const merged = items.map((it) => {
+        const key = buildRecountItemKey(it.bin_location, it.item_code);
+        const mark = marks[key];
+        if (!mark || mark.stage !== currentStage) return it;
+        if (it.is_recounted) return it;
+        remaining[key] = mark;
+        return { ...it, is_recounted: true, counted_qty_in_stage: mark.qty };
+    });
+    return { items: merged, marks: remaining };
+};
 
 async function saveMasterCatalogChunked(
     stk: string,
@@ -260,6 +319,11 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         useState<W2WItemData | null>(null);
     const [recountModalLoc, setRecountModalLoc] = useState('');
     const [recountModalQty, setRecountModalQty] = useState('');
+    const recountMarksRef = useRef<Record<string, LocalRecountMark>>({});
+    const recountRequestIdRef = useRef(0);
+    // true cuando la etapa actual proviene de caché o servidor para la bodega
+    // seleccionada (no del valor por defecto). Evita falsos "cambio de fase".
+    const stageKnownRef = useRef(false);
 
     // Hardware & Camera Scanner
     const [scannerOpen, setScannerOpen] = useState(false);
@@ -275,7 +339,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
     const activeSessionRef = useRef(activeSession);
     const activeSessionIdRef = useRef(activeSessionId);
     const phaseAlertShownRef = useRef(false);
+    const stockroomRef = useRef(stockroom);
 
+    stockroomRef.current = stockroom;
     stageRef.current = stage;
     activeSessionRef.current = activeSession;
     activeSessionIdRef.current = activeSessionId;
@@ -399,6 +465,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 if (typeof parsedState.stage === 'number') {
                     restoredStage = parsedState.stage;
                     stageRef.current = parsedState.stage;
+                    stageKnownRef.current = true;
                     setStage(parsedState.stage);
                 }
                 if (parsedState.activeSession) {
@@ -651,6 +718,57 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             }
         }, [stockroom, persistLocalState]);
 
+    // Única rutina para aplicar un cambio de fase o cierre de sesión remoto:
+    // limpia la sesión y el estado de captura, y avisa al operador.
+    const handleRemotePhaseChange = useCallback(
+        (nextStage: number, stageChanged: boolean) => {
+            const stk = stockroomRef.current;
+            phaseAlertShownRef.current = true;
+            stageRef.current = nextStage;
+            stageKnownRef.current = true;
+            activeSessionRef.current = null;
+            activeSessionIdRef.current = null;
+            recountMarksRef.current = {};
+            setScannerOpen(false);
+            setRecountModalItem(null);
+            setRecountSearch('');
+            setRecountItems([]);
+            setStage(nextStage);
+            setActiveSession(null);
+            setActiveSessionId(null);
+            setItemCode('');
+            setDescription('');
+            setBinSys('');
+            setItemData(null);
+            setCountedQty('');
+            // Si el inventario finalizó (Fase 0), regresar a selección de bodega;
+            // si avanzó a otra fase (>= 1), quedarse en la bodega en la pantalla de Iniciar Sesión de la nueva fase.
+            if (nextStage === 0) {
+                setHasConfirmedStockroom(false);
+            }
+            persistLocalState(stk, nextStage, null, null);
+            fetchStockrooms();
+            Vibration.vibrate([0, 150, 80, 150]);
+
+            const message =
+                nextStage === 0
+                    ? `La fase de inventario en la Bodega ${stk} ha finalizado en el servidor.`
+                    : stageChanged
+                      ? `La Bodega ${stk} cambió a Fase ${nextStage}. Inicia sesión para continuar en la nueva fase.`
+                      : `La sesión de conteo en la Bodega ${stk} fue cerrada en el servidor.`;
+
+            Alert.alert('Fase Finalizada', message, [
+                {
+                    text: 'Aceptar',
+                    onPress: () => {
+                        phaseAlertShownRef.current = false;
+                    },
+                },
+            ]);
+        },
+        [persistLocalState, fetchStockrooms]
+    );
+
     // Fetch Stage Info
     const fetchSummary = useCallback(async () => {
         if (!isConnectedRef.current) {
@@ -667,11 +785,35 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 typeof res.data === 'object' &&
                 !Array.isArray(res.data)
             ) {
+                if (stockroom !== stockroomRef.current) {
+                    // Respuesta de una bodega que ya no está seleccionada
+                    return;
+                }
                 const nextStage =
                     res.data.stage !== undefined && res.data.stage !== null
                         ? Number(res.data.stage)
                         : 0;
+                if (
+                    res.data.stages_by_stockroom &&
+                    typeof res.data.stages_by_stockroom === 'object'
+                ) {
+                    setStagesByStockroom(res.data.stages_by_stockroom);
+                }
+                const prevStage = stageRef.current;
+                if (
+                    stageKnownRef.current &&
+                    prevStage > 0 &&
+                    nextStage !== prevStage
+                ) {
+                    // Cambio de fase detectado (SSE, sync o polling): siempre
+                    // pasar por la rutina que limpia la sesión y avisa.
+                    if (!phaseAlertShownRef.current) {
+                        handleRemotePhaseChange(nextStage, true);
+                    }
+                    return;
+                }
                 stageRef.current = nextStage;
+                stageKnownRef.current = true;
                 setStage(nextStage);
                 persistLocalState(
                     stockroom,
@@ -679,12 +821,6 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     activeSessionRef.current,
                     activeSessionIdRef.current
                 );
-                if (
-                    res.data.stages_by_stockroom &&
-                    typeof res.data.stages_by_stockroom === 'object'
-                ) {
-                    setStagesByStockroom(res.data.stages_by_stockroom);
-                }
             }
         } catch (e) {
             if (isAxiosError(e) && !e.response) {
@@ -697,45 +833,149 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         } finally {
             setLoadingSummary(false);
         }
-    }, [stockroom, persistLocalState]);
+    }, [stockroom, persistLocalState, handleRemotePhaseChange]);
+
+    // Persiste la lista de reconteo (ya con marcas locales) para uso offline
+    const persistRecountList = useCallback(
+        (stk: string, stg: number, items: W2WItemData[]) => {
+            const snapshot: CachedRecountList = { stage: stg, items };
+            AsyncStorage.setItem(
+                getRecountListKey(stk),
+                JSON.stringify(snapshot)
+            ).catch(() => {});
+        },
+        []
+    );
+
+    const persistRecountMarks = useCallback(
+        (stk: string, marks: Record<string, LocalRecountMark>) => {
+            recountMarksRef.current = marks;
+            AsyncStorage.setItem(
+                getRecountLocalMarksKey(stk),
+                JSON.stringify(marks)
+            ).catch(() => {});
+        },
+        []
+    );
+
+    // Carga la lista de reconteo y las marcas locales desde caché (solo si
+    // corresponden a la etapa actual).
+    const loadCachedRecounts = useCallback(
+        async (stk: string, stg: number) => {
+            try {
+                const [listStr, marksStr] = await Promise.all([
+                    AsyncStorage.getItem(getRecountListKey(stk)),
+                    AsyncStorage.getItem(getRecountLocalMarksKey(stk)),
+                ]);
+                const marks: Record<string, LocalRecountMark> = {};
+                if (marksStr) {
+                    const parsed = JSON.parse(marksStr) as Record<
+                        string,
+                        LocalRecountMark
+                    >;
+                    for (const [k, v] of Object.entries(parsed)) {
+                        if (v && v.stage === stg) marks[k] = v;
+                    }
+                }
+                recountMarksRef.current = marks;
+
+                if (!listStr) return false;
+                const cached = JSON.parse(listStr) as CachedRecountList;
+                if (cached.stage !== stg || !Array.isArray(cached.items)) {
+                    return false;
+                }
+                const merged = applyLocalRecountMarks(cached.items, marks, stg);
+                setRecountItems(sortRecountItems(merged.items));
+                return true;
+            } catch (e) {
+                console.warn('[W2W Cache] Error leyendo reconteos locales:', e);
+                return false;
+            }
+        },
+        []
+    );
+
+    // Marca un ítem como recontado en la lista local y en caché
+    const markItemRecounted = useCallback(
+        (binLocation: string | undefined, code: string, qty: number) => {
+            const stk = stockroomRef.current;
+            const stg = stageRef.current;
+            const key = buildRecountItemKey(binLocation, code);
+            persistRecountMarks(stk, {
+                ...recountMarksRef.current,
+                [key]: { qty, stage: stg },
+            });
+            setRecountItems((prev) => {
+                const next = sortRecountItems(
+                    prev.map((it) =>
+                        buildRecountItemKey(it.bin_location, it.item_code) ===
+                        key
+                            ? {
+                                  ...it,
+                                  is_recounted: true,
+                                  counted_qty_in_stage: qty,
+                              }
+                            : it
+                    )
+                );
+                persistRecountList(stk, stg, next);
+                return next;
+            });
+        },
+        [persistRecountList, persistRecountMarks]
+    );
 
     // Fetch Stage >= 2 Recount List (filtered by assigned aisles on backend, sorted by bin location)
     const fetchRecounts = useCallback(async () => {
+        const stk = stockroom;
+        const requestId = ++recountRequestIdRef.current;
         setLoadingRecounts(true);
         try {
+            if (!isConnectedRef.current) {
+                await loadCachedRecounts(stk, stageRef.current);
+                return;
+            }
             const res = await client.get<{ items?: W2WItemData[] }>(
                 '/api/recount_list/active',
-                { params: { stockroom } }
+                { params: { stockroom: stk } }
             );
-            if (res.data && res.data.items) {
-                const sorted = [...res.data.items].sort((a, b) => {
-                    const recA = Boolean(a.is_recounted);
-                    const recB = Boolean(b.is_recounted);
-                    if (recA !== recB) return recA ? 1 : -1;
-                    const locA = (a.bin_location || '').trim().toUpperCase();
-                    const locB = (b.bin_location || '').trim().toUpperCase();
-                    const emptyA = !locA || locA === 'N/A';
-                    const emptyB = !locB || locB === 'N/A';
-                    if (emptyA !== emptyB) return emptyA ? 1 : -1;
-                    const cmp = locA.localeCompare(locB, undefined, {
-                        numeric: true,
-                        sensitivity: 'base',
-                    });
-                    if (cmp !== 0) return cmp;
-                    return (a.item_code || '').localeCompare(
-                        b.item_code || ''
-                    );
-                });
-                setRecountItems(sorted);
-            } else {
-                setRecountItems([]);
+            // Ignorar respuestas obsoletas (cambio de bodega o petición más nueva)
+            if (
+                requestId !== recountRequestIdRef.current ||
+                stk !== stockroomRef.current
+            ) {
+                return;
             }
+            if (
+                !res.data ||
+                typeof res.data !== 'object' ||
+                Array.isArray(res.data)
+            ) {
+                // Respuesta inválida (ej. portal cautivo): usar caché
+                await loadCachedRecounts(stk, stageRef.current);
+                return;
+            }
+            const stg = stageRef.current;
+            const merged = applyLocalRecountMarks(
+                res.data.items || [],
+                recountMarksRef.current,
+                stg
+            );
+            const sorted = sortRecountItems(merged.items);
+            persistRecountMarks(stk, merged.marks);
+            persistRecountList(stk, stg, sorted);
+            setRecountItems(sorted);
         } catch (e) {
             console.warn('Error al cargar lista de reconteos:', e);
+            if (requestId === recountRequestIdRef.current) {
+                await loadCachedRecounts(stk, stageRef.current);
+            }
         } finally {
-            setLoadingRecounts(false);
+            if (requestId === recountRequestIdRef.current) {
+                setLoadingRecounts(false);
+            }
         }
-    }, [stockroom]);
+    }, [stockroom, loadCachedRecounts, persistRecountList, persistRecountMarks]);
 
     // Start New Count Session
     const handleStartSession = async (): Promise<W2WSession | null> => {
@@ -835,6 +1075,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             if (nextStockroom === stockroom) {
                 return;
             }
+            stageKnownRef.current = false;
+            recountMarksRef.current = {};
+            stockroomRef.current = nextStockroom;
             setStockroom(nextStockroom);
             setItemCode('');
             setDescription('');
@@ -873,9 +1116,13 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
 
     useEffect(() => {
         if (!hasConfirmedStockroom) return;
-        loadLocalCacheForStockroom(stockroom).then(() => {
-            fetchSummary();
-            fetchActiveSession();
+        loadLocalCacheForStockroom(stockroom).then(async () => {
+            // Primero la etapa y luego la sesión: si la fase cambió mientras la
+            // app estaba cerrada, la sesión local se limpia y la consulta de
+            // sesión deja el estado que realmente tiene el servidor (evita la
+            // carrera entre ambas peticiones).
+            await fetchSummary();
+            await fetchActiveSession();
             syncMasterCatalog(stockroom);
         });
     }, [
@@ -966,49 +1213,14 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             const stageChanged = prevStage > 0 && nextStage !== prevStage;
             const sessionClosedRemotely = hadSession && !hasServerSession;
 
+            if (stockroom !== stockroomRef.current) return;
             if (stageChanged || sessionClosedRemotely) {
-                phaseAlertShownRef.current = true;
-                setScannerOpen(false);
-                setRecountModalItem(null);
-                setRecountSearch('');
-                setRecountItems([]);
-                setStage(nextStage);
-                setActiveSession(null);
-                setActiveSessionId(null);
-                setItemCode('');
-                setDescription('');
-                setBinSys('');
-                setItemData(null);
-                setCountedQty('');
-                // Si el inventario finalizó (Fase 0), regresar a selección de bodega;
-                // si avanzó a otra fase (>= 1), quedarse en la bodega en la pantalla de Iniciar Sesión de la nueva fase.
-                if (nextStage === 0) {
-                    setHasConfirmedStockroom(false);
-                }
-                persistLocalState(stockroom, nextStage, null, null);
-                fetchStockrooms();
-                Vibration.vibrate([0, 150, 80, 150]);
-
-                const message =
-                    nextStage === 0
-                        ? `La fase de inventario en la Bodega ${stockroom} ha finalizado en el servidor.`
-                        : stageChanged
-                          ? `La Bodega ${stockroom} cambió a Fase ${nextStage}. Inicia sesión para continuar en la nueva fase.`
-                          : `La sesión de conteo en la Bodega ${stockroom} fue cerrada en el servidor.`;
-
-                Alert.alert('Fase Finalizada', message, [
-                    {
-                        text: 'Aceptar',
-                        onPress: () => {
-                            phaseAlertShownRef.current = false;
-                        },
-                    },
-                ]);
+                handleRemotePhaseChange(nextStage, stageChanged);
             }
         } catch {
             // Si no hay red (modo offline), no interrumpir al usuario
         }
-    }, [hasConfirmedStockroom, stockroom, persistLocalState, fetchStockrooms]);
+    }, [hasConfirmedStockroom, stockroom, handleRemotePhaseChange]);
 
     useEffect(() => {
         if (!hasConfirmedStockroom) return;
@@ -1443,6 +1655,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             description: description || 'N/A',
             bin_location_system: binSys || 'N/A',
             timestamp: nowIso,
+            // Fase en la que se capturó (los conteos offline pueden sincronizarse
+            // después de un cambio de fase; el servidor debe validarla).
+            stage: stageRef.current,
         };
 
         const countRecord: CountedItemRecord = {
@@ -1571,6 +1786,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             bin_location_system: bin_location_system || 'N/A',
             timestamp: nowIso,
             overwrite: true,
+            stage: stageRef.current,
         };
 
         const countRecord: CountedItemRecord = {
@@ -1585,6 +1801,10 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         };
 
         const finishCorrection = () => {
+            // En fase >= 2 reflejar la corrección en la lista de reconteo
+            if (stageRef.current >= 2) {
+                markItemRecounted(bin_location_system, item_code, newQty);
+            }
             setCorrectionModalData(null);
             setCorrectionQty('');
             setItemCode('');
@@ -1615,7 +1835,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 recordLocalCount(stockroom || '01', countRecord, false);
                 finishCorrection();
                 fetchSummary();
-                if (stage >= 2) fetchRecounts();
+                if (stageRef.current >= 2) fetchRecounts();
             }
         } catch (e) {
             if (isAxiosError(e) && !e.response) {
@@ -1669,17 +1889,51 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             return;
         }
 
+        const currentItem = recountModalItem;
+        const codeClean = currentItem.item_code.trim().toUpperCase();
+        const binSystem = currentItem.bin_location || 'N/A';
+        const itemKey = buildRecountItemKey(currentItem.bin_location, codeClean);
+
+        // Detección local de duplicados (funciona sin red): si el ítem ya fue
+        // recontado en esta fase, pedir confirmación y enviar como corrección.
+        const latestItem =
+            recountItems.find(
+                (it) =>
+                    buildRecountItemKey(it.bin_location, it.item_code) ===
+                    itemKey
+            ) || currentItem;
+        const localMark = recountMarksRef.current[itemKey];
+        const alreadyRecounted =
+            Boolean(latestItem.is_recounted) ||
+            (localMark !== undefined && localMark.stage === stageRef.current);
+        if (alreadyRecounted) {
+            Vibration.vibrate([0, 80, 50, 80]);
+            setRecountModalItem(null);
+            setDuplicatePrompt({
+                item_code: codeClean,
+                counted_location: locClean,
+                previous_qty: Number(
+                    localMark?.qty ?? latestItem.counted_qty_in_stage ?? 0
+                ),
+                description: currentItem.description || 'N/A',
+                bin_location_system: binSystem,
+                stage: stageRef.current,
+                attempted_qty: qtyNum,
+            });
+            return;
+        }
+
         setIsSaving(true);
-        const codeClean = recountModalItem.item_code.trim().toUpperCase();
         const payload = {
             session_id: currentSessionId,
             stockroom: stockroom || '01',
             item_code: codeClean,
             counted_qty: qtyNum,
             counted_location: locClean,
-            description: recountModalItem.description || 'N/A',
-            bin_location_system: recountModalItem.bin_location || 'N/A',
+            description: currentItem.description || 'N/A',
+            bin_location_system: binSystem,
             timestamp: new Date().toISOString(),
+            stage: stageRef.current,
         };
 
         if (!isConnectedRef.current) {
@@ -1687,17 +1941,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 await queueRequest('/api/w2w/save_count', 'post', payload);
                 eventEmitter.emit(EVENTS.SYNC_NEEDED);
                 Vibration.vibrate([0, 80, 40, 80]);
-                setRecountItems((prev) =>
-                    prev.map((it) =>
-                        it.item_code === codeClean
-                            ? {
-                                  ...it,
-                                  is_recounted: true,
-                                  counted_qty_in_stage: qtyNum,
-                              }
-                            : it
-                    )
-                );
+                markItemRecounted(currentItem.bin_location, codeClean, qtyNum);
                 setRecountModalItem(null);
             } finally {
                 setIsSaving(false);
@@ -1709,17 +1953,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             const res = await client.post('/api/w2w/save_count', payload);
             if (res.status === 200 || res.status === 201) {
                 Vibration.vibrate([0, 100, 50, 100]);
-                setRecountItems((prev) =>
-                    prev.map((it) =>
-                        it.item_code === codeClean
-                            ? {
-                                  ...it,
-                                  is_recounted: true,
-                                  counted_qty_in_stage: qtyNum,
-                              }
-                            : it
-                    )
-                );
+                markItemRecounted(currentItem.bin_location, codeClean, qtyNum);
                 setRecountModalItem(null);
                 fetchSummary();
                 fetchRecounts();
@@ -1732,33 +1966,23 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     stage?: number;
                 };
                 Vibration.vibrate([0, 120, 60, 120]);
-                const currentItem = recountModalItem;
                 setRecountModalItem(null);
                 setDuplicatePrompt({
                     item_code: codeClean,
                     counted_location: locClean,
                     previous_qty: Number(errData.existing_qty ?? 0),
-                    description: currentItem?.description || 'N/A',
-                    bin_location_system: currentItem?.bin_location || 'N/A',
+                    description: currentItem.description || 'N/A',
+                    bin_location_system: binSystem,
                     existing_username: errData.existing_username,
                     stage: errData.stage ?? stage,
                     attempted_qty: qtyNum,
                 });
                 return;
             }
+            // Sin respuesta: client.ts ya encoló el POST en offline_sync_queue
             if (isAxiosError(e) && !e.response) {
                 Vibration.vibrate([0, 80, 40, 80]);
-                setRecountItems((prev) =>
-                    prev.map((it) =>
-                        it.item_code === codeClean
-                            ? {
-                                  ...it,
-                                  is_recounted: true,
-                                  counted_qty_in_stage: qtyNum,
-                              }
-                            : it
-                    )
-                );
+                markItemRecounted(currentItem.bin_location, codeClean, qtyNum);
                 setRecountModalItem(null);
                 return;
             }
