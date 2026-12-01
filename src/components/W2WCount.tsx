@@ -287,6 +287,12 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
 
     // Form Capture State
     const [countedLocation, setCountedLocation] = useState('');
+    const [locationModalOpen, setLocationModalOpen] = useState(false);
+    const [checkingLocation, setCheckingLocation] = useState(false);
+    const [closingLocation, setClosingLocation] = useState(false);
+    const [closedLocationsLocal, setClosedLocationsLocal] = useState<
+        Record<string, { closedBy: string; closedAt: string }>
+    >({});
     const [itemCode, setItemCode] = useState('');
     const [description, setDescription] = useState('');
     const [binSys, setBinSys] = useState('');
@@ -730,6 +736,8 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             activeSessionIdRef.current = null;
             recountMarksRef.current = {};
             setScannerOpen(false);
+            setLocationModalOpen(false);
+            setClosedLocationsLocal({});
             setRecountModalItem(null);
             setRecountSearch('');
             setRecountItems([]);
@@ -1537,6 +1545,150 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         setRecountSearch(parsedSku);
     };
 
+    // Enter Location (Step 1 -> Step 2 Modal) with server closed-location check
+    const handleEnterLocation = async (rawLoc?: string) => {
+        const locClean = (rawLoc ?? countedLocation).trim().toUpperCase();
+        if (!locClean) {
+            Alert.alert(
+                'Ubicación requerida',
+                'Escanee o ingrese el código de la ubicación (BIN).'
+            );
+            locationInputRef.current?.focus();
+            return;
+        }
+
+        const localClosed = closedLocationsLocal[locClean];
+        if (localClosed) {
+            Alert.alert(
+                'Ubicación Cerrada',
+                `La ubicación "${locClean}" ya fue cerrada en esta fase. No se puede volver a ingresar para evitar duplicados.`
+            );
+            setCountedLocation('');
+            locationInputRef.current?.focus();
+            return;
+        }
+
+        if (isConnectedRef.current) {
+            setCheckingLocation(true);
+            try {
+                const res = await client.get('/api/locations/status', {
+                    params: {
+                        stockroom: stockroomRef.current,
+                        location_code: locClean,
+                    },
+                    timeout: 5000,
+                });
+                if (res.data?.aisle_allowed === false) {
+                    Alert.alert(
+                        'Ubicación no permitida',
+                        res.data.aisle_message ||
+                            `Bin "${locClean}" corresponde a pasillo no asignado`
+                    );
+                    setCountedLocation('');
+                    locationInputRef.current?.focus();
+                    return;
+                }
+                if (res.data?.closed) {
+                    const who = res.data.closed_by || 'otro operador';
+                    setClosedLocationsLocal((prev) => ({
+                        ...prev,
+                        [locClean]: {
+                            closedBy: who,
+                            closedAt: res.data.closed_at || '',
+                        },
+                    }));
+                    Alert.alert(
+                        'Ubicación Cerrada',
+                        `La ubicación "${locClean}" ya fue cerrada por ${who} en la Fase ${
+                            res.data.stage ?? stageRef.current
+                        }.\n\nNo puede ser ingresada por otro operador para evitar duplicados.`
+                    );
+                    setCountedLocation('');
+                    locationInputRef.current?.focus();
+                    return;
+                }
+            } catch (err) {
+                console.warn(
+                    '[W2W] Error verificando estado de ubicación (continuando):',
+                    err
+                );
+            } finally {
+                setCheckingLocation(false);
+            }
+        }
+
+        setCountedLocation(locClean);
+        setItemCode('');
+        setDescription('');
+        setBinSys('');
+        setItemData(null);
+        setCountedQty('');
+        setLocationModalOpen(true);
+        Vibration.vibrate(70);
+        setTimeout(() => itemInputRef.current?.focus(), 200);
+    };
+
+    // Execute Close Location in Backend
+    const executeCloseLocation = async () => {
+        const locClean = countedLocation.trim().toUpperCase();
+        if (!locClean || !activeSessionId) return;
+
+        setClosingLocation(true);
+        try {
+            if (isConnectedRef.current) {
+                await client.post('/api/locations/close', {
+                    session_id: activeSessionId,
+                    location_code: locClean,
+                });
+            }
+            setClosedLocationsLocal((prev) => ({
+                ...prev,
+                [locClean]: {
+                    closedBy: 'usted',
+                    closedAt: new Date().toISOString(),
+                },
+            }));
+            setLocationModalOpen(false);
+            setCountedLocation('');
+            setItemCode('');
+            setDescription('');
+            setBinSys('');
+            setItemData(null);
+            setCountedQty('');
+            Vibration.vibrate([0, 60, 40, 60]);
+            Alert.alert(
+                'Ubicación Cerrada',
+                `La ubicación "${locClean}" ha sido cerrada correctamente. Ningún otro operador podrá ingresar a ella.`
+            );
+            setTimeout(() => locationInputRef.current?.focus(), 200);
+        } catch (err: any) {
+            const detail =
+                err?.response?.data?.detail ||
+                'No se pudo cerrar la ubicación. Verifique su conexión e intente nuevamente.';
+            Alert.alert('Error al cerrar ubicación', String(detail));
+        } finally {
+            setClosingLocation(false);
+        }
+    };
+
+    // Confirm Close Location Alert
+    const handleConfirmCloseLocation = () => {
+        const locClean = countedLocation.trim().toUpperCase();
+        if (!locClean) return;
+        Alert.alert(
+            'Confirmar Cierre de Ubicación',
+            `¿Está seguro que desea cerrar la ubicación "${locClean}"?\n\nUna vez cerrada, ningún otro operador podrá ingresar a ella para evitar duplicados.`,
+            [
+                { text: 'Cancelar', style: 'cancel' },
+                {
+                    text: 'Cerrar Ubicación',
+                    style: 'destructive',
+                    onPress: executeCloseLocation,
+                },
+            ]
+        );
+    };
+
     // Handle Hardware & Camera Scan Result
     const handleScanResult = (scannedCode: string) => {
         setScannerOpen(false);
@@ -1557,10 +1709,8 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         const parsed = parseBarcode(scannedCode);
         const clean = (parsed.itemCode || scannedCode).trim().toUpperCase();
 
-        if (scanTarget === 'location' || (!countedLocation && !scanTarget)) {
-            setCountedLocation(scannedCode.trim().toUpperCase());
-            Vibration.vibrate(70);
-            setTimeout(() => itemInputRef.current?.focus(), 150);
+        if (!locationModalOpen || scanTarget === 'location') {
+            handleEnterLocation(scannedCode);
         } else {
             setItemCode(clean);
             handleSearchItem(clean);
@@ -1601,6 +1751,26 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 'Ingrese una cantidad entera válida (>= 0).'
             );
             qtyInputRef.current?.focus();
+            return;
+        }
+
+        // Bloquear ítems que no existen ni en el maestro de ítems ni en el maestro WMS
+        const isNotCataloged =
+            itemData &&
+            itemData.item_code.trim().toUpperCase() === codeClean &&
+            itemData.in_master === false &&
+            !itemData.in_wms_master;
+        const hasLocalCatalog = Object.keys(masterCatalog).length > 0;
+        const missingInLocalCatalog =
+            !itemData && hasLocalCatalog && !masterCatalog[codeClean];
+
+        if (isNotCataloged || missingInLocalCatalog) {
+            Vibration.vibrate([0, 80, 50, 80]);
+            Alert.alert(
+                'Ítem no registrado',
+                `El ítem "${codeClean}" no existe en el maestro de ítems ni en el maestro WMS. No se permite su registro.`
+            );
+            itemInputRef.current?.focus();
             return;
         }
 
@@ -2702,12 +2872,11 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     </View>
                 ) : (
                     <>
-                        {/* Formulario de Captura Físico W2W */}
+                        {/* Paso 1: Ventana para Escanear o Ingresar Ubicación (BIN) */}
                         <View style={styles.card}>
-                            {/* 1. Ubicación Física (BIN) */}
                             <View style={styles.inputGroup}>
                                 <Text style={styles.label}>
-                                    1. UBICACIÓN FÍSICA (BIN) *
+                                    ESCANEAR O INGRESAR UBICACIÓN (BIN) *
                                 </Text>
                                 <View style={styles.inputRow}>
                                     <TextInput
@@ -2719,10 +2888,11 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                                 val.toUpperCase()
                                             )
                                         }
-                                        placeholder=""
+                                        placeholder="Escanee o escriba la ubicación"
                                         autoCapitalize="characters"
+                                        returnKeyType="go"
                                         onSubmitEditing={() =>
-                                            itemInputRef.current?.focus()
+                                            handleEnterLocation()
                                         }
                                     />
                                     <TouchableOpacity
@@ -2731,6 +2901,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                             setScanTarget('location');
                                             setScannerOpen(true);
                                         }}
+                                        disabled={checkingLocation}
                                     >
                                         <Icon
                                             name="barcode-scan"
@@ -2741,155 +2912,16 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                 </View>
                             </View>
 
-                            {/* 2. Código de Producto (SKU / EAN) */}
-                            <View style={styles.inputGroup}>
-                                <Text style={styles.label}>
-                                    2. CÓDIGO PRODUCTO (SKU / EAN) *
-                                </Text>
-                                <View style={styles.inputRow}>
-                                    <TextInput
-                                        ref={itemInputRef}
-                                        style={styles.inputSku}
-                                        value={itemCode}
-                                        onChangeText={(val) =>
-                                            setItemCode(val.toUpperCase())
-                                        }
-                                        placeholder="Escanee o ingrese SKU"
-                                        autoCapitalize="characters"
-                                        onSubmitEditing={() =>
-                                            handleSearchItem()
-                                        }
-                                    />
-                                    <TouchableOpacity
-                                        style={styles.searchBtn}
-                                        onPress={() => handleSearchItem()}
-                                        disabled={loadingItem}
-                                    >
-                                        {loadingItem ? (
-                                            <ActivityIndicator
-                                                size="small"
-                                                color="#fff"
-                                            />
-                                        ) : (
-                                            <Icon
-                                                name="magnify"
-                                                size={22}
-                                                color="#fff"
-                                            />
-                                        )}
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        style={styles.scanIconButton}
-                                        onPress={() => {
-                                            setScanTarget('item');
-                                            setScannerOpen(true);
-                                        }}
-                                    >
-                                        <Icon
-                                            name="barcode-scan"
-                                            size={24}
-                                            color={fluent.colors.neutralPrimary}
-                                        />
-                                    </TouchableOpacity>
-                                </View>
-                            </View>
-
-                            {/* Ficha de Información del Ítem */}
-                            {itemData && (
-                                <View style={styles.itemInfoCard}>
-                                    <View style={styles.itemInfoRow}>
-                                        <Text
-                                            selectable
-                                            style={styles.itemInfoCode}
-                                        >
-                                            {itemData.item_code}
-                                        </Text>
-                                        <View
-                                            style={[
-                                                styles.itemTag,
-                                                itemData.in_master !== false
-                                                    ? styles.tagMaster
-                                                    : styles.tagFound,
-                                            ]}
-                                        >
-                                            <Text style={styles.tagText}>
-                                                {itemData.in_master !== false
-                                                    ? 'CATALOGADO'
-                                                    : itemData.in_wms_master
-                                                    ? 'HALLAZGO WMS (SALDO 0)'
-                                                    : 'NO CATALOGADO'}
-                                            </Text>
-                                        </View>
-                                    </View>
-                                    <Text
-                                        style={styles.itemInfoDesc}
-                                        numberOfLines={2}
-                                    >
-                                        {description}
-                                    </Text>
-                                    <View style={styles.itemMetaRow}>
-                                        <Text style={styles.itemMetaText}>
-                                            BIN Sistema:{' '}
-                                            <Text style={styles.metaBold}>
-                                                {binSys}
-                                            </Text>
-                                        </Text>
-                                    </View>
-                                </View>
-                            )}
-
-                            {/* 3. Cantidad Contada */}
-                            <View style={styles.inputGroup}>
-                                <Text style={styles.label}>
-                                    3. CANTIDAD FÍSICA CONTADA *
-                                </Text>
-                                <View style={styles.qtyContainer}>
-                                    <TextInput
-                                        ref={qtyInputRef}
-                                        style={styles.inputQty}
-                                        value={countedQty}
-                                        onChangeText={setCountedQty}
-                                        onFocus={() => {
-                                            const raw = itemCode.trim();
-                                            if (!raw || loadingItem) return;
-                                            const parsed = parseBarcode(raw);
-                                            const normalized = (
-                                                parsed.itemCode || raw
-                                            )
-                                                .trim()
-                                                .toUpperCase();
-                                            if (
-                                                normalized &&
-                                                (!itemData ||
-                                                    itemData.item_code
-                                                        .trim()
-                                                        .toUpperCase() !==
-                                                        normalized)
-                                            ) {
-                                                handleSearchItem(raw, {
-                                                    skipFocusQty: true,
-                                                });
-                                            }
-                                        }}
-                                        placeholder="0"
-                                        keyboardType="number-pad"
-                                        selectTextOnFocus={true}
-                                        returnKeyType="done"
-                                        onSubmitEditing={handleSaveCount}
-                                    />
-                                </View>
-                            </View>
-
-                            {/* Botón de Enviar Conteo W2W */}
                             <TouchableOpacity
                                 style={[
                                     styles.saveButton,
-                                    isSaving && styles.saveButtonDisabled,
+                                    checkingLocation &&
+                                        styles.saveButtonDisabled,
                                 ]}
-                                onPress={handleSaveCount}
-                                disabled={isSaving}
+                                onPress={() => handleEnterLocation()}
+                                disabled={checkingLocation}
                             >
-                                {isSaving ? (
+                                {checkingLocation ? (
                                     <ActivityIndicator
                                         size="small"
                                         color="#fff"
@@ -2897,17 +2929,327 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                 ) : (
                                     <>
                                         <Icon
-                                            name="check-circle-outline"
+                                            name="map-marker-check-outline"
                                             size={22}
                                             color="#fff"
                                         />
                                         <Text style={styles.saveButtonText}>
-                                            REGISTRAR CONTEO W2W
+                                            INGRESAR A UBICACIÓN
                                         </Text>
                                     </>
                                 )}
                             </TouchableOpacity>
                         </View>
+
+                        {/* Paso 2: Modal de Escaneo de Ítem, Cantidad y Cierre de Ubicación */}
+                        <Modal
+                            visible={locationModalOpen}
+                            transparent
+                            animationType="slide"
+                            onRequestClose={() => {
+                                if (!isSaving && !closingLocation) {
+                                    setLocationModalOpen(false);
+                                }
+                            }}
+                        >
+                            <View style={styles.modalOverlay}>
+                                <View style={styles.locationModalCard}>
+                                    <View style={styles.locationModalHeader}>
+                                        <View style={styles.locationModalBadge}>
+                                            <Icon
+                                                name="map-marker"
+                                                size={18}
+                                                color={fluent.colors.primary}
+                                            />
+                                            <Text
+                                                style={
+                                                    styles.locationModalTitle
+                                                }
+                                            >
+                                                UBICACIÓN: {countedLocation}
+                                            </Text>
+                                        </View>
+                                        <TouchableOpacity
+                                            onPress={() => {
+                                                if (
+                                                    !isSaving &&
+                                                    !closingLocation
+                                                ) {
+                                                    setLocationModalOpen(false);
+                                                }
+                                            }}
+                                            style={styles.modalCloseIconBtn}
+                                        >
+                                            <Icon
+                                                name="close"
+                                                size={22}
+                                                color={
+                                                    fluent.colors
+                                                        .neutralSecondary
+                                                }
+                                            />
+                                        </TouchableOpacity>
+                                    </View>
+
+                                    <ScrollView
+                                        keyboardShouldPersistTaps="handled"
+                                        showsVerticalScrollIndicator={false}
+                                    >
+                                        {/* 1. Código de Producto (SKU / EAN) */}
+                                        <View style={styles.inputGroup}>
+                                            <Text style={styles.label}>
+                                                1. CÓDIGO PRODUCTO (SKU / EAN) *
+                                            </Text>
+                                            <View style={styles.inputRow}>
+                                                <TextInput
+                                                    ref={itemInputRef}
+                                                    style={styles.inputSku}
+                                                    value={itemCode}
+                                                    onChangeText={(val) =>
+                                                        setItemCode(
+                                                            val.toUpperCase()
+                                                        )
+                                                    }
+                                                    placeholder="Escanee o ingrese SKU"
+                                                    autoCapitalize="characters"
+                                                    onSubmitEditing={() =>
+                                                        handleSearchItem()
+                                                    }
+                                                />
+                                                <TouchableOpacity
+                                                    style={styles.searchBtn}
+                                                    onPress={() =>
+                                                        handleSearchItem()
+                                                    }
+                                                    disabled={loadingItem}
+                                                >
+                                                    {loadingItem ? (
+                                                        <ActivityIndicator
+                                                            size="small"
+                                                            color="#fff"
+                                                        />
+                                                    ) : (
+                                                        <Icon
+                                                            name="magnify"
+                                                            size={22}
+                                                            color="#fff"
+                                                        />
+                                                    )}
+                                                </TouchableOpacity>
+                                                <TouchableOpacity
+                                                    style={
+                                                        styles.scanIconButton
+                                                    }
+                                                    onPress={() => {
+                                                        setScanTarget('item');
+                                                        setScannerOpen(true);
+                                                    }}
+                                                >
+                                                    <Icon
+                                                        name="barcode-scan"
+                                                        size={24}
+                                                        color={
+                                                            fluent.colors
+                                                                .neutralPrimary
+                                                        }
+                                                    />
+                                                </TouchableOpacity>
+                                            </View>
+                                        </View>
+
+                                        {/* Ficha de Información del Ítem */}
+                                        {itemData && (
+                                            <View style={styles.itemInfoCard}>
+                                                <View
+                                                    style={styles.itemInfoRow}
+                                                >
+                                                    <Text
+                                                        selectable
+                                                        style={
+                                                            styles.itemInfoCode
+                                                        }
+                                                    >
+                                                        {itemData.item_code}
+                                                    </Text>
+                                                    <View
+                                                        style={[
+                                                            styles.itemTag,
+                                                            itemData.in_master !==
+                                                            false
+                                                                ? styles.tagMaster
+                                                                : styles.tagFound,
+                                                        ]}
+                                                    >
+                                                        <Text
+                                                            style={
+                                                                styles.tagText
+                                                            }
+                                                        >
+                                                            {itemData.in_master !==
+                                                            false
+                                                                ? 'CATALOGADO'
+                                                                : itemData.in_wms_master
+                                                                ? 'HALLAZGO WMS (SALDO 0)'
+                                                                : 'NO CATALOGADO'}
+                                                        </Text>
+                                                    </View>
+                                                </View>
+                                                <Text
+                                                    style={styles.itemInfoDesc}
+                                                    numberOfLines={2}
+                                                >
+                                                    {description}
+                                                </Text>
+                                                <View
+                                                    style={styles.itemMetaRow}
+                                                >
+                                                    <Text
+                                                        style={
+                                                            styles.itemMetaText
+                                                        }
+                                                    >
+                                                        BIN Sistema:{' '}
+                                                        <Text
+                                                            style={
+                                                                styles.metaBold
+                                                            }
+                                                        >
+                                                            {binSys}
+                                                        </Text>
+                                                    </Text>
+                                                </View>
+                                            </View>
+                                        )}
+
+                                        {/* 2. Cantidad Contada */}
+                                        <View style={styles.inputGroup}>
+                                            <Text style={styles.label}>
+                                                2. CANTIDAD FÍSICA CONTADA *
+                                            </Text>
+                                            <View style={styles.qtyContainer}>
+                                                <TextInput
+                                                    ref={qtyInputRef}
+                                                    style={styles.inputQty}
+                                                    value={countedQty}
+                                                    onChangeText={setCountedQty}
+                                                    onFocus={() => {
+                                                        const raw =
+                                                            itemCode.trim();
+                                                        if (
+                                                            !raw ||
+                                                            loadingItem
+                                                        )
+                                                            return;
+                                                        const parsed =
+                                                            parseBarcode(raw);
+                                                        const normalized = (
+                                                            parsed.itemCode ||
+                                                            raw
+                                                        )
+                                                            .trim()
+                                                            .toUpperCase();
+                                                        if (
+                                                            normalized &&
+                                                            (!itemData ||
+                                                                itemData.item_code
+                                                                    .trim()
+                                                                    .toUpperCase() !==
+                                                                    normalized)
+                                                        ) {
+                                                            handleSearchItem(
+                                                                raw,
+                                                                {
+                                                                    skipFocusQty:
+                                                                        true,
+                                                                }
+                                                            );
+                                                        }
+                                                    }}
+                                                    placeholder="0"
+                                                    keyboardType="number-pad"
+                                                    selectTextOnFocus={true}
+                                                    returnKeyType="done"
+                                                    onSubmitEditing={
+                                                        handleSaveCount
+                                                    }
+                                                />
+                                            </View>
+                                        </View>
+
+                                        {/* Botón de Enviar Conteo W2W */}
+                                        <TouchableOpacity
+                                            style={[
+                                                styles.saveButton,
+                                                isSaving &&
+                                                    styles.saveButtonDisabled,
+                                            ]}
+                                            onPress={handleSaveCount}
+                                            disabled={
+                                                isSaving || closingLocation
+                                            }
+                                        >
+                                            {isSaving ? (
+                                                <ActivityIndicator
+                                                    size="small"
+                                                    color="#fff"
+                                                />
+                                            ) : (
+                                                <>
+                                                    <Icon
+                                                        name="check-circle-outline"
+                                                        size={22}
+                                                        color="#fff"
+                                                    />
+                                                    <Text
+                                                        style={
+                                                            styles.saveButtonText
+                                                        }
+                                                    >
+                                                        REGISTRAR CONTEO W2W
+                                                    </Text>
+                                                </>
+                                            )}
+                                        </TouchableOpacity>
+
+                                        {/* Botón Cerrar Ubicación (debajo de Registrar Conteo) */}
+                                        <TouchableOpacity
+                                            style={[
+                                                styles.closeLocationBtn,
+                                                closingLocation &&
+                                                    styles.saveButtonDisabled,
+                                            ]}
+                                            onPress={handleConfirmCloseLocation}
+                                            disabled={
+                                                isSaving || closingLocation
+                                            }
+                                        >
+                                            {closingLocation ? (
+                                                <ActivityIndicator
+                                                    size="small"
+                                                    color="#b91c1c"
+                                                />
+                                            ) : (
+                                                <>
+                                                    <Icon
+                                                        name="lock-check-outline"
+                                                        size={20}
+                                                        color="#b91c1c"
+                                                    />
+                                                    <Text
+                                                        style={
+                                                            styles.closeLocationBtnText
+                                                        }
+                                                    >
+                                                        CERRAR UBICACIÓN{' '}
+                                                        {countedLocation}
+                                                    </Text>
+                                                </>
+                                            )}
+                                        </TouchableOpacity>
+                                    </ScrollView>
+                                </View>
+                            </View>
+                        </Modal>
 
                         {/* Historial Reciente de la Sesión Móvil */}
                         {recentCounts.length > 0 && (
@@ -4380,6 +4722,65 @@ const styles = StyleSheet.create({
         fontSize: 13,
         fontWeight: '700',
         color: fluent.colors.white,
+    },
+    modalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0, 0, 0, 0.55)',
+        justifyContent: 'center',
+        padding: 16,
+    },
+    locationModalCard: {
+        backgroundColor: fluent.colors.white,
+        borderRadius: fluent.radius.md,
+        padding: 16,
+        maxHeight: '90%',
+        borderWidth: 1,
+        borderColor: fluent.colors.neutralQuaternary,
+    },
+    locationModalHeader: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingBottom: 12,
+        marginBottom: 12,
+        borderBottomWidth: 1,
+        borderBottomColor: fluent.colors.neutralLight,
+    },
+    locationModalBadge: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        backgroundColor: '#eff6ff',
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        borderRadius: fluent.radius.xs,
+        borderWidth: 1,
+        borderColor: '#bfdbfe',
+    },
+    locationModalTitle: {
+        fontSize: 14,
+        fontWeight: '700',
+        color: fluent.colors.primary,
+    },
+    modalCloseIconBtn: {
+        padding: 4,
+    },
+    closeLocationBtn: {
+        marginTop: 10,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 8,
+        paddingVertical: 13,
+        borderRadius: fluent.radius.xs,
+        backgroundColor: '#fef2f2',
+        borderWidth: 1,
+        borderColor: '#fecaca',
+    },
+    closeLocationBtnText: {
+        fontSize: 13,
+        fontWeight: '700',
+        color: '#b91c1c',
     },
 });
 
