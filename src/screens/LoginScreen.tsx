@@ -9,9 +9,13 @@ import {
     Vibration,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import Icon from 'react-native-vector-icons/MaterialCommunityIcons';
 import { AuthContext } from '../context/AuthContext';
 import fluent from '../theme/fluent';
+
+const REMEMBER_USER_KEY = 'remembered_username';
+const REMEMBER_ENABLED_KEY = 'remember_username_enabled';
 
 const LoginScreen: React.FC = () => {
     const {
@@ -25,7 +29,48 @@ const LoginScreen: React.FC = () => {
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [isPasswordVisible, setIsPasswordVisible] = useState(false);
+    const [rememberUser, setRememberUser] = useState(true);
     const [error, setError] = useState('');
+
+    useEffect(() => {
+        const loadRememberedUser = async () => {
+            try {
+                const entries = await AsyncStorage.multiGet([
+                    REMEMBER_ENABLED_KEY,
+                    REMEMBER_USER_KEY,
+                ]);
+                const enabled = entries[0]?.[1];
+                const savedUser = entries[1]?.[1];
+                if (enabled === 'false') {
+                    setRememberUser(false);
+                } else {
+                    setRememberUser(true);
+                    if (savedUser) {
+                        setUsername(savedUser);
+                    }
+                }
+            } catch {
+                // Ignorar error de lectura de almacenamiento
+            }
+        };
+        loadRememberedUser();
+    }, []);
+
+    const handleToggleRememberUser = async () => {
+        const next = !rememberUser;
+        setRememberUser(next);
+        try {
+            await AsyncStorage.setItem(
+                REMEMBER_ENABLED_KEY,
+                next ? 'true' : 'false'
+            );
+            if (!next) {
+                await AsyncStorage.removeItem(REMEMBER_USER_KEY);
+            }
+        } catch {
+            // Ignorar error de escritura
+        }
+    };
 
     const handleBiometricLogin = async () => {
         setError('');
@@ -60,6 +105,15 @@ const LoginScreen: React.FC = () => {
         setError('');
         try {
             await login(username, password);
+            if (rememberUser) {
+                await AsyncStorage.multiSet([
+                    [REMEMBER_ENABLED_KEY, 'true'],
+                    [REMEMBER_USER_KEY, username.trim()],
+                ]);
+            } else {
+                await AsyncStorage.setItem(REMEMBER_ENABLED_KEY, 'false');
+                await AsyncStorage.removeItem(REMEMBER_USER_KEY);
+            }
         } catch (e) {
             Vibration.vibrate([0, 200, 100, 200]);
             setError(
@@ -121,13 +175,13 @@ const LoginScreen: React.FC = () => {
                 </View>
 
                 <View style={styles.inputContainer}>
-                    <Text style={styles.label}>Contraseña</Text>
+                    <Text style={styles.label}>PIN / Contraseña</Text>
                     <View style={styles.passwordContainer}>
                         <TextInput
                             style={styles.passwordInput}
                             value={password}
                             onChangeText={setPassword}
-                            placeholder="Ingresa tu contraseña"
+                            placeholder="Ingresa tu PIN o contraseña"
                             placeholderTextColor="#999"
                             secureTextEntry={!isPasswordVisible}
                         />
@@ -145,6 +199,28 @@ const LoginScreen: React.FC = () => {
                         </TouchableOpacity>
                     </View>
                 </View>
+
+                <TouchableOpacity
+                    style={styles.rememberRow}
+                    onPress={handleToggleRememberUser}
+                    activeOpacity={0.7}
+                    disabled={isLoading}
+                >
+                    <Icon
+                        name={
+                            rememberUser
+                                ? 'checkbox-marked'
+                                : 'checkbox-blank-outline'
+                        }
+                        size={22}
+                        color={
+                            rememberUser
+                                ? fluent.colors.primary
+                                : fluent.colors.neutralSecondary
+                        }
+                    />
+                    <Text style={styles.rememberText}>Recordar usuario</Text>
+                </TouchableOpacity>
 
                 <View style={styles.actionsContainer}>
                     <TouchableOpacity
@@ -265,6 +341,17 @@ const styles = StyleSheet.create({
     eyeIcon: {
         padding: 12,
         paddingRight: 14,
+    },
+    rememberRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginBottom: 8,
+        gap: 8,
+    },
+    rememberText: {
+        fontSize: 14,
+        color: fluent.colors.neutralPrimary,
+        fontWeight: '500',
     },
     actionsContainer: {
         flexDirection: 'row',
