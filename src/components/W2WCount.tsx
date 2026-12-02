@@ -53,6 +53,8 @@ interface W2WStockroomsResponse {
     assigned_stockrooms?: string[];
     assigned_zones?: string[];
     allowed_bins_by_stockroom?: Record<string, string[]>;
+    valid_bins_by_stockroom?: Record<string, string[]>;
+    valid_bins?: string[];
     stages_by_stockroom?: Record<string, number>;
 }
 
@@ -60,6 +62,8 @@ interface W2WItemData {
     item_code: string;
     description?: string;
     bin_location?: string;
+    stock_unit?: string;
+    issue_unit?: string;
     system_qty?: number;
     c1?: number | null;
     c2?: number | null;
@@ -117,6 +121,7 @@ const W2W_STOCKROOM_KEY = 'w2w_stockroom';
 const W2W_STOCKROOMS_LIST_KEY = 'w2w_available_stockrooms';
 const W2W_ASSIGNED_ZONES_KEY = 'w2w_assigned_zones_cache';
 const W2W_ALLOWED_BINS_KEY = 'w2w_allowed_bins_cache';
+const W2W_VALID_BINS_KEY = 'w2w_valid_bins_cache';
 const MASTER_CHUNK_SIZE = 1000;
 const getMasterCacheKey = (stk: string) => `w2w_items_master_${stk}`;
 const getMasterChunksCountKey = (stk: string) => `w2w_items_master_${stk}_chunks`;
@@ -350,6 +355,8 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
     const recountRequestIdRef = useRef(0);
     const assignedZonesRef = useRef<string[]>([]);
     const allowedBinsByStockroomRef = useRef<Record<string, Set<string>>>({});
+    const validBinsByStockroomRef = useRef<Record<string, Set<string>>>({});
+    const allValidBinsRef = useRef<Set<string>>(new Set());
     // true cuando la etapa actual proviene de caché o servidor para la bodega
     // seleccionada (no del valor por defecto). Evita falsos "cambio de fase".
     const stageKnownRef = useRef(false);
@@ -592,6 +599,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                             item_code: key,
                             description: item.description,
                             bin_location: item.bin_location,
+                            stock_unit: item.stock_unit,
                             system_qty: item.system_qty,
                             in_master: true,
                         };
@@ -622,6 +630,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 item_code: key,
                 description: item.description,
                 bin_location: item.bin_location,
+                stock_unit: item.stock_unit,
                 system_qty: item.system_qty,
                 in_master: true,
             };
@@ -647,14 +656,53 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
 
     // Fetch available stockrooms & stages
     const fetchStockrooms = useCallback(async () => {
+        const applyValidBinsMap = (
+            rawByStk: Record<string, string[]>,
+            persist = false
+        ) => {
+            const nextMap: Record<string, Set<string>> = {};
+            const allSet = new Set<string>();
+            Object.entries(rawByStk).forEach(([stk, bins]) => {
+                if (Array.isArray(bins)) {
+                    const stkKey = String(stk).trim().toUpperCase() || '01';
+                    const binSet = new Set<string>();
+                    bins.forEach((b) => {
+                        const clean = String(b).trim().toUpperCase();
+                        if (clean) {
+                            binSet.add(clean);
+                            allSet.add(clean);
+                        }
+                    });
+                    if (binSet.size > 0) {
+                        nextMap[stkKey] = binSet;
+                    }
+                }
+            });
+            if (allSet.size > 0) {
+                validBinsByStockroomRef.current = nextMap;
+                allValidBinsRef.current = allSet;
+                if (persist) {
+                    AsyncStorage.setItem(
+                        W2W_VALID_BINS_KEY,
+                        JSON.stringify(rawByStk)
+                    ).catch(() => {});
+                }
+            }
+        };
+
         const restoreOfflineZones = async () => {
             try {
-                const [cachedZonesStr, cachedBinsStr, userStr] =
-                    await Promise.all([
-                        AsyncStorage.getItem(W2W_ASSIGNED_ZONES_KEY),
-                        AsyncStorage.getItem(W2W_ALLOWED_BINS_KEY),
-                        AsyncStorage.getItem('user'),
-                    ]);
+                const [
+                    cachedZonesStr,
+                    cachedBinsStr,
+                    cachedValidBinsStr,
+                    userStr,
+                ] = await Promise.all([
+                    AsyncStorage.getItem(W2W_ASSIGNED_ZONES_KEY),
+                    AsyncStorage.getItem(W2W_ALLOWED_BINS_KEY),
+                    AsyncStorage.getItem(W2W_VALID_BINS_KEY),
+                    AsyncStorage.getItem('user'),
+                ]);
                 if (cachedZonesStr) {
                     const parsed = JSON.parse(cachedZonesStr) as string[];
                     if (Array.isArray(parsed)) {
@@ -688,6 +736,14 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     });
                     allowedBinsByStockroomRef.current = nextMap;
                 }
+                if (cachedValidBinsStr) {
+                    const parsedValid = JSON.parse(
+                        cachedValidBinsStr
+                    ) as Record<string, string[]>;
+                    if (parsedValid && typeof parsedValid === 'object') {
+                        applyValidBinsMap(parsedValid, false);
+                    }
+                }
             } catch {
                 // Ignorar error de lectura de caché de zonas
             }
@@ -702,6 +758,10 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             }
             await restoreOfflineZones();
             return;
+        }
+        // Precargar maestro cacheado si aún no está en memoria
+        if (allValidBinsRef.current.size === 0) {
+            await restoreOfflineZones();
         }
         setLoadingStockrooms(true);
         try {
@@ -752,6 +812,75 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     W2W_ALLOWED_BINS_KEY,
                     JSON.stringify(data.allowed_bins_by_stockroom)
                 ).catch(() => {});
+            }
+            let validBinsLoaded = false;
+            if (
+                data.valid_bins_by_stockroom &&
+                typeof data.valid_bins_by_stockroom === 'object' &&
+                Object.keys(data.valid_bins_by_stockroom).length > 0
+            ) {
+                applyValidBinsMap(data.valid_bins_by_stockroom, true);
+                validBinsLoaded = allValidBinsRef.current.size > 0;
+            } else if (
+                Array.isArray(data.valid_bins) &&
+                data.valid_bins.length > 0
+            ) {
+                applyValidBinsMap({ '*': data.valid_bins }, true);
+                validBinsLoaded = allValidBinsRef.current.size > 0;
+            }
+            if (!validBinsLoaded) {
+                try {
+                    const slottingRes = await client.get<{
+                        storage?: Record<
+                            string,
+                            {
+                                bin_code?: string;
+                                stockroom?: string;
+                                stockrooms?: string[];
+                            }
+                        >;
+                    }>('/api/admin/slotting-config', { timeout: 6000 });
+                    const storage = slottingRes.data?.storage;
+                    if (storage && typeof storage === 'object') {
+                        const extractedByStk: Record<string, string[]> = {};
+                        Object.entries(storage).forEach(([rawKey, info]) => {
+                            const binCode = String(
+                                info?.bin_code || rawKey.split('::')[0] || ''
+                            )
+                                .trim()
+                                .toUpperCase();
+                            if (!binCode) return;
+                            const stks =
+                                Array.isArray(info?.stockrooms) &&
+                                info.stockrooms.length > 0
+                                    ? info.stockrooms
+                                    : String(
+                                          info?.stockroom ||
+                                              (rawKey.includes('::')
+                                                  ? rawKey.split('::')[1]
+                                                  : '01')
+                                      )
+                                          .split(',')
+                                          .map((s) => s.trim())
+                                          .filter(Boolean);
+                            const normalizedStks =
+                                stks.length > 0 ? stks : ['01'];
+                            normalizedStks.forEach((stk) => {
+                                const stkKey =
+                                    String(stk).trim().toUpperCase() || '01';
+                                if (!extractedByStk[stkKey]) {
+                                    extractedByStk[stkKey] = [];
+                                }
+                                extractedByStk[stkKey].push(binCode);
+                            });
+                        });
+                        if (Object.keys(extractedByStk).length > 0) {
+                            applyValidBinsMap(extractedByStk, true);
+                        }
+                    }
+                } catch {
+                    // Operadores sin permiso 'inventory' dependen de exists_in_master en /api/locations/status
+                }
             }
             if (
                 data.stages_by_stockroom &&
@@ -1035,13 +1164,17 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
     );
 
     // Fetch Stage >= 2 Recount List (filtered by assigned aisles on backend, sorted by bin location)
-    const fetchRecounts = useCallback(async () => {
+    const fetchRecounts = useCallback(async (silent = false) => {
         const stk = stockroom;
         const requestId = ++recountRequestIdRef.current;
-        setLoadingRecounts(true);
+        if (!silent) {
+            setLoadingRecounts(true);
+        }
         try {
             if (!isConnectedRef.current) {
-                await loadCachedRecounts(stk, stageRef.current);
+                if (!silent) {
+                    await loadCachedRecounts(stk, stageRef.current);
+                }
                 return;
             }
             const res = await client.get<{ items?: W2WItemData[] }>(
@@ -1061,7 +1194,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 Array.isArray(res.data)
             ) {
                 // Respuesta inválida (ej. portal cautivo): usar caché
-                await loadCachedRecounts(stk, stageRef.current);
+                if (!silent) {
+                    await loadCachedRecounts(stk, stageRef.current);
+                }
                 return;
             }
             const stg = stageRef.current;
@@ -1076,7 +1211,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             setRecountItems(sorted);
         } catch (e) {
             console.warn('Error al cargar lista de reconteos:', e);
-            if (requestId === recountRequestIdRef.current) {
+            if (!silent && requestId === recountRequestIdRef.current) {
                 await loadCachedRecounts(stk, stageRef.current);
             }
         } finally {
@@ -1258,15 +1393,65 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             fetchSummary();
         });
 
-        const unsubW2W = subscribeW2WCountMutated(() => {
+        const unsubW2W = subscribeW2WCountMutated((payload) => {
             if (stageRef.current < 2) return;
+            const currentStk = (stockroomRef.current || '01')
+                .trim()
+                .toUpperCase();
+            if (
+                payload.stockroom &&
+                payload.stockroom.trim().toUpperCase() !== currentStk
+            ) {
+                return;
+            }
+            if (payload.item_code) {
+                const evtCode = payload.item_code.trim().toUpperCase();
+                const evtLoc = (payload.counted_location || '')
+                    .trim()
+                    .toUpperCase();
+                setRecountItems((prev) => {
+                    const matchingCodeCount = prev.filter(
+                        (it) =>
+                            (it.item_code || '').trim().toUpperCase() ===
+                            evtCode
+                    ).length;
+                    let changed = false;
+                    const updated = prev.map((it) => {
+                        const codeMatch =
+                            (it.item_code || '').trim().toUpperCase() ===
+                            evtCode;
+                        if (!codeMatch) return it;
+                        const locNorm = (it.bin_location || '')
+                            .trim()
+                            .toUpperCase();
+                        const locMatch =
+                            !evtLoc ||
+                            locNorm === evtLoc ||
+                            matchingCodeCount === 1;
+                        if (!locMatch) return it;
+                        changed = true;
+                        return {
+                            ...it,
+                            is_recounted: true,
+                            counted_qty_in_stage:
+                                typeof payload.counted_qty === 'number'
+                                    ? payload.counted_qty
+                                    : it.counted_qty_in_stage,
+                        };
+                    });
+                    if (!changed) return prev;
+                    const sorted = sortRecountItems(updated);
+                    persistRecountList(currentStk, stageRef.current, sorted);
+                    return sorted;
+                });
+            }
             if (recountRefreshTimer) {
                 clearTimeout(recountRefreshTimer);
             }
             recountRefreshTimer = setTimeout(() => {
                 recountRefreshTimer = null;
-                fetchRecounts();
-            }, 450);
+                fetchRecounts(true);
+            }, 300);
         });
 
         return () => {
@@ -1276,7 +1461,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 clearTimeout(recountRefreshTimer);
             }
         };
-    }, [hasConfirmedStockroom, fetchSummary, fetchRecounts]);
+    }, [hasConfirmedStockroom, fetchSummary, fetchRecounts, persistRecountList]);
 
     // Monitorear si la fase o sesión fue cerrada/cambiada en el servidor
     const checkServerPhaseChange = useCallback(async () => {
@@ -1375,11 +1560,17 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
 
         const interval = setInterval(() => {
             checkServerPhaseChange();
+            if (stageRef.current >= 2 && isConnectedRef.current) {
+                fetchRecounts(true);
+            }
         }, 10000);
 
         const appStateSub = AppState.addEventListener('change', (nextState) => {
             if (nextState === 'active') {
                 checkServerPhaseChange();
+                if (stageRef.current >= 2 && isConnectedRef.current) {
+                    fetchRecounts(true);
+                }
             }
         });
 
@@ -1387,7 +1578,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             clearInterval(interval);
             appStateSub.remove();
         };
-    }, [hasConfirmedStockroom, stage, checkServerPhaseChange]);
+    }, [hasConfirmedStockroom, stage, checkServerPhaseChange, fetchRecounts]);
 
     // Handle Item Search (Online first, fallback to local master cache)
     const handleSearchItem = async (
@@ -1658,6 +1849,27 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             return;
         }
 
+        const blockIfNotInMaster = (customMessage?: string) => {
+            if (allValidBinsRef.current.size === 0) return false;
+            const stkKey = (stockroomRef.current || '01').toUpperCase();
+            const stkBins = validBinsByStockroomRef.current[stkKey];
+            const existsInMaster =
+                (stkBins ? stkBins.has(locClean) : false) ||
+                allValidBinsRef.current.has(locClean);
+            if (!existsInMaster) {
+                Vibration.vibrate([0, 120, 60, 120]);
+                Alert.alert(
+                    'Ubicación no válida',
+                    customMessage ||
+                        `La ubicación "${locClean}" no corresponde al maestro de ubicaciones del almacén.`
+                );
+                setCountedLocation('');
+                locationInputRef.current?.focus();
+                return true;
+            }
+            return false;
+        };
+
         const blockIfLocallyClosed = () => {
             const localClosed = closedLocationsLocal[locClean];
             if (!localClosed) return false;
@@ -1675,13 +1887,13 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             if (!allowedZones || allowedZones.length === 0) return false;
             const stkKey = (stockroomRef.current || '01').toUpperCase();
             const allowedBins = allowedBinsByStockroomRef.current[stkKey];
-            const inAllowedBins = allowedBins
-                ? allowedBins.has(locClean)
-                : false;
-            const matchesPrefix = allowedZones.some((z) =>
-                locClean.startsWith(z)
+            const hasOfficialBinsMap = Boolean(
+                allowedBins && allowedBins.size > 0
             );
-            if (!inAllowedBins && !matchesPrefix) {
+            const isAllowed = hasOfficialBinsMap
+                ? Boolean(allowedBins?.has(locClean))
+                : allowedZones.some((z) => locClean.startsWith(z));
+            if (!isAllowed) {
                 Vibration.vibrate([0, 120, 60, 120]);
                 Alert.alert(
                     'Ubicación no permitida',
@@ -1704,6 +1916,26 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     },
                     timeout: 5000,
                 });
+                if (
+                    res.data?.exists_in_master === false ||
+                    res.data?.valid === false
+                ) {
+                    Vibration.vibrate([0, 120, 60, 120]);
+                    Alert.alert(
+                        'Ubicación no válida',
+                        res.data.master_message ||
+                            `La ubicación "${locClean}" no corresponde al maestro de ubicaciones del almacén.`
+                    );
+                    setCountedLocation('');
+                    locationInputRef.current?.focus();
+                    return;
+                }
+                if (
+                    res.data?.exists_in_master === undefined &&
+                    res.data?.valid === undefined
+                ) {
+                    if (blockIfNotInMaster()) return;
+                }
                 if (res.data?.aisle_allowed === false) {
                     Alert.alert(
                         'Ubicación no permitida',
@@ -1747,12 +1979,14 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     '[W2W] Error verificando estado de ubicación (usando respaldo local):',
                     err
                 );
+                if (blockIfNotInMaster()) return;
                 if (blockIfAisleNotAllowedOffline()) return;
                 if (blockIfLocallyClosed()) return;
             } finally {
                 setCheckingLocation(false);
             }
         } else {
+            if (blockIfNotInMaster()) return;
             if (blockIfAisleNotAllowedOffline()) return;
             if (blockIfLocallyClosed()) return;
         }
@@ -2211,6 +2445,21 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             Alert.alert('Validación', 'Ingrese la ubicación física.');
             return;
         }
+        if (allValidBinsRef.current.size > 0) {
+            const stkKey = (stockroomRef.current || '01').toUpperCase();
+            const stkBins = validBinsByStockroomRef.current[stkKey];
+            const existsInMaster =
+                (stkBins ? stkBins.has(locClean) : false) ||
+                allValidBinsRef.current.has(locClean);
+            if (!existsInMaster) {
+                Vibration.vibrate([0, 120, 60, 120]);
+                Alert.alert(
+                    'Ubicación no válida',
+                    `La ubicación "${locClean}" no corresponde al maestro de ubicaciones del almacén.`
+                );
+                return;
+            }
+        }
         if (isNaN(qtyNum) || qtyNum < 0) {
             Alert.alert(
                 'Validación',
@@ -2405,7 +2654,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                             </View>
                             <View style={styles.flexOne}>
                                 <Text style={styles.stockroomGateTitle}>
-                                    SELECCIONAR BODEGA W2W
+                                    SELECCIONAR BODEGA
                                 </Text>
                                 <Text style={styles.stockroomGateSubtitle}>
                                     Elige la bodega donde vas a contar antes de
@@ -2566,7 +2815,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     <View style={styles.stageTitleRow}>
                         <Icon name="warehouse" size={17} color="#0284c7" />
                         <Text style={styles.stageTitleText} numberOfLines={1}>
-                            INVENTARIO W2W
+                            INVENTARIO
                         </Text>
                         <View style={styles.stockroomPill}>
                             <Text style={styles.stockroomPillText}>
@@ -2656,7 +2905,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                 </Text>
                             </View>
                             <TouchableOpacity
-                                onPress={fetchRecounts}
+                                onPress={() => fetchRecounts()}
                                 disabled={loadingRecounts}
                                 style={styles.recountRefreshBtn}
                             >
@@ -2838,7 +3087,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                         </View>
                                         <Text
                                             style={styles.recountDesc}
-                                            numberOfLines={1}
+                                            numberOfLines={2}
                                         >
                                             {item.description || 'N/A'}
                                         </Text>
@@ -3225,10 +3474,54 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                                 </View>
                                                 <Text
                                                     style={styles.itemInfoDesc}
-                                                    numberOfLines={2}
+                                                    numberOfLines={3}
                                                 >
                                                     {description}
                                                 </Text>
+                                                {(() => {
+                                                    const normalizedUnit = (
+                                                        itemData.stock_unit ||
+                                                        ''
+                                                    )
+                                                        .trim()
+                                                        .toUpperCase();
+                                                    const isNonEa =
+                                                        normalizedUnit !== 'EA';
+                                                    return (
+                                                        <View
+                                                            style={
+                                                                styles.itemUnitRow
+                                                            }
+                                                        >
+                                                            <Text
+                                                                style={
+                                                                    styles.itemUnitLabel
+                                                                }
+                                                            >
+                                                                Unidad de
+                                                                medida:
+                                                            </Text>
+                                                            <View
+                                                                style={[
+                                                                    styles.itemUnitBadge,
+                                                                    isNonEa &&
+                                                                        styles.itemUnitBadgeAlert,
+                                                                ]}
+                                                            >
+                                                                <Text
+                                                                    style={[
+                                                                        styles.itemUnitValue,
+                                                                        isNonEa &&
+                                                                            styles.itemUnitValueAlert,
+                                                                    ]}
+                                                                >
+                                                                    {normalizedUnit ||
+                                                                        'N/A'}
+                                                                </Text>
+                                                            </View>
+                                                        </View>
+                                                    );
+                                                })()}
                                                 <View
                                                     style={styles.itemMetaRow}
                                                 >
@@ -3491,7 +3784,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                         <View style={styles.modalHeader}>
                             <Text selectable style={styles.modalTitle}>
                                 {stage === 4 ? 'Verificar' : 'Recontar'} —{' '}
-                                {recountModalItem?.item_code}
+                                <Text style={styles.recountModalCode}>
+                                    {recountModalItem?.item_code}
+                                </Text>
                             </Text>
                             <TouchableOpacity
                                 onPress={() => setRecountModalItem(null)}
@@ -3503,9 +3798,49 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                 />
                             </TouchableOpacity>
                         </View>
-                        <Text style={styles.recountModalDesc} numberOfLines={2}>
+                        <Text style={styles.recountModalDesc} numberOfLines={3}>
                             {recountModalItem?.description || 'N/A'}
                         </Text>
+                        {recountModalItem &&
+                            (() => {
+                                const codeKey = (
+                                    recountModalItem.item_code || ''
+                                )
+                                    .trim()
+                                    .toUpperCase();
+                                const rawUnit =
+                                    recountModalItem.stock_unit ||
+                                    masterCatalog[codeKey]?.stock_unit ||
+                                    '';
+                                const normalizedUnit = rawUnit
+                                    .trim()
+                                    .toUpperCase();
+                                const isNonEa = normalizedUnit !== 'EA';
+                                return (
+                                    <View style={styles.itemUnitRow}>
+                                        <Text style={styles.itemUnitLabel}>
+                                            Unidad de medida:
+                                        </Text>
+                                        <View
+                                            style={[
+                                                styles.itemUnitBadge,
+                                                isNonEa &&
+                                                    styles.itemUnitBadgeAlert,
+                                            ]}
+                                        >
+                                            <Text
+                                                style={[
+                                                    styles.itemUnitValue,
+                                                    isNonEa &&
+                                                        styles.itemUnitValueAlert,
+                                                ]}
+                                            >
+                                                {normalizedUnit || 'N/A'}
+                                            </Text>
+                                        </View>
+                                    </View>
+                                );
+                            })()}
                         {stage === 4 && recountModalItem && (
                             <View style={styles.stage4HistoryBox}>
                                 <Text style={styles.stage4HistoryBold}>
@@ -4144,13 +4479,16 @@ const styles = StyleSheet.create({
         borderBottomColor: fluent.colors.neutralLight,
     },
     recountSku: {
-        fontSize: 13,
-        fontWeight: '600',
-        color: fluent.colors.neutralPrimary,
+        fontSize: 17,
+        fontWeight: '800',
+        color: fluent.colors.primaryDarker,
     },
     recountDesc: {
-        fontSize: 11,
-        color: fluent.colors.neutralSecondary,
+        fontSize: 14,
+        lineHeight: 19,
+        fontWeight: '500',
+        color: fluent.colors.neutralPrimary,
+        marginTop: 2,
     },
     recountBinBadge: {
         backgroundColor: fluent.colors.warningLight,
@@ -4242,9 +4580,11 @@ const styles = StyleSheet.create({
         marginBottom: 4,
     },
     itemInfoCode: {
-        fontSize: 14,
-        fontWeight: '700',
+        fontSize: 19,
+        fontWeight: '800',
         color: fluent.colors.primaryDarker,
+        flexShrink: 1,
+        marginRight: 8,
     },
     itemTag: {
         paddingHorizontal: 6,
@@ -4259,10 +4599,39 @@ const styles = StyleSheet.create({
         color: fluent.colors.success,
     },
     itemInfoDesc: {
-        fontSize: 12,
+        fontSize: 16,
+        lineHeight: 22,
         color: fluent.colors.neutralPrimary,
-        fontWeight: '500',
-        marginBottom: 6,
+        fontWeight: '600',
+        marginBottom: 8,
+    },
+    itemUnitRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        marginBottom: 8,
+    },
+    itemUnitLabel: {
+        fontSize: 13,
+        fontWeight: '600',
+        color: fluent.colors.neutralSecondary,
+    },
+    itemUnitBadge: {
+        backgroundColor: fluent.colors.primaryLight,
+        paddingHorizontal: 8,
+        paddingVertical: 2,
+        borderRadius: fluent.radius.xs,
+    },
+    itemUnitBadgeAlert: {
+        backgroundColor: fluent.colors.error,
+    },
+    itemUnitValue: {
+        fontSize: 14,
+        fontWeight: '800',
+        color: fluent.colors.primaryDarker,
+    },
+    itemUnitValueAlert: {
+        color: fluent.colors.white,
     },
     itemMetaRow: {
         flexDirection: 'row',
@@ -4834,10 +5203,17 @@ const styles = StyleSheet.create({
         fontWeight: '700',
         color: fluent.colors.white,
     },
+    recountModalCode: {
+        fontSize: 19,
+        fontWeight: '800',
+        color: fluent.colors.primaryDarker,
+    },
     recountModalDesc: {
-        fontSize: 12,
-        color: fluent.colors.neutralSecondary,
-        marginBottom: 12,
+        fontSize: 16,
+        lineHeight: 22,
+        fontWeight: '600',
+        color: fluent.colors.neutralPrimary,
+        marginBottom: 8,
     },
     recountModalInput: {
         borderWidth: 1,

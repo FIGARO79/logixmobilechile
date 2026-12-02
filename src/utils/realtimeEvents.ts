@@ -7,8 +7,12 @@ export interface InventoryStagePayload {
 
 export interface W2WCountMutatedPayload {
     item_code?: string;
+    stockroom?: string;
+    counted_location?: string;
     stage?: number;
+    counted_qty?: number;
     count_id?: number;
+    username?: string;
 }
 
 type StageListener = (payload: InventoryStagePayload) => void;
@@ -97,13 +101,29 @@ function processSseBlock(block: string): void {
                 typeof parsedData.item_code === 'string'
                     ? parsedData.item_code
                     : undefined,
+            stockroom:
+                typeof parsedData.stockroom === 'string'
+                    ? parsedData.stockroom
+                    : undefined,
+            counted_location:
+                typeof parsedData.counted_location === 'string'
+                    ? parsedData.counted_location
+                    : undefined,
             stage:
                 typeof parsedData.stage === 'number'
                     ? parsedData.stage
                     : undefined,
+            counted_qty:
+                typeof parsedData.counted_qty === 'number'
+                    ? parsedData.counted_qty
+                    : undefined,
             count_id:
                 typeof parsedData.count_id === 'number'
                     ? parsedData.count_id
+                    : undefined,
+            username:
+                typeof parsedData.username === 'string'
+                    ? parsedData.username
                     : undefined,
         });
     }

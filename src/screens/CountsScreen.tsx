@@ -75,7 +75,7 @@ const styles = StyleSheet.create({
     },
     tab: {
         flex: 1,
-        paddingVertical: 12,
+        paddingVertical: 8,
         alignItems: 'center',
         borderBottomWidth: 2,
         borderBottomColor: 'transparent',

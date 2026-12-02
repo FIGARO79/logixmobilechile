@@ -92,7 +92,7 @@ const SyncStatusHeader: React.FC = () => {
         <View style={styles.container}>
             <Icon name="cloud-check" size={22} color={fluent.colors.success} />
             <Text style={[styles.text, { color: fluent.colors.success }]}>
-                Al día
+                En línea
             </Text>
         </View>
     );

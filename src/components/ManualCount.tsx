@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
     View,
     Text,
@@ -12,11 +12,19 @@ import {
     ScrollView,
     Vibration,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from '@react-native-community/netinfo';
+import { isAxiosError } from 'axios';
 import Icon from 'react-native-vector-icons/MaterialCommunityIcons';
 import client from '../api/client';
 import ScannerModal from './ScannerModal';
 import useDataWedge from '../hooks/useDataWedge';
 import fluent from '../theme/fluent';
+import { queueRequest, processQueue } from '../utils/syncManager';
+import eventEmitter, { EVENTS } from '../utils/events';
+
+const MANUAL_ITEMS_CACHE_KEY = 'manual_count_items_cache';
+const MANUAL_RECENT_CACHE_KEY = 'manual_count_recent_cache';
 
 interface AuditItemData {
     item_code: string;
@@ -24,6 +32,7 @@ interface AuditItemData {
     system_qty: number;
     system_bin?: string;
     abc_code?: string;
+    offline?: boolean;
 }
 
 interface RecentAuditRecord {
@@ -31,6 +40,17 @@ interface RecentAuditRecord {
     item_code: string;
     bin_location: string;
     physical_qty: number;
+    executed_date: string;
+    offline?: boolean;
+}
+
+interface ManualSavePayload {
+    item_code: string;
+    item_description: string;
+    bin_location: string;
+    system_qty: number;
+    physical_qty: number;
+    abc_code?: string;
     executed_date: string;
 }
 
@@ -44,31 +64,196 @@ const ManualCount: React.FC = () => {
     const [recentAudits, setRecentAudits] = useState<RecentAuditRecord[]>([]);
     const [scannerOpen, setScannerOpen] = useState(false);
     const [scanTarget, setScanTarget] = useState<'bin' | 'item' | null>(null);
+    const [isConnected, setIsConnected] = useState(true);
 
+    const isConnectedRef = useRef(true);
+    const itemsCacheRef = useRef<Record<string, AuditItemData>>({});
     const binRef = useRef<TextInput | null>(null);
     const itemRef = useRef<TextInput | null>(null);
     const qtyRef = useRef<TextInput | null>(null);
 
-    const fetchRecentAudits = async () => {
+    const persistRecentCache = useCallback((records: RecentAuditRecord[]) => {
+        AsyncStorage.setItem(
+            MANUAL_RECENT_CACHE_KEY,
+            JSON.stringify(records.slice(0, 20))
+        ).catch(() => {});
+    }, []);
+
+    const cacheAuditItem = useCallback((item: AuditItemData) => {
+        const key = item.item_code.trim().toUpperCase();
+        if (!key) return;
+        const nextMap = { ...itemsCacheRef.current, [key]: item };
+        itemsCacheRef.current = nextMap;
+        AsyncStorage.setItem(
+            MANUAL_ITEMS_CACHE_KEY,
+            JSON.stringify(nextMap)
+        ).catch(() => {});
+    }, []);
+
+    const loadLocalCaches = useCallback(async () => {
+        try {
+            const [itemsStr, recentStr] = await Promise.all([
+                AsyncStorage.getItem(MANUAL_ITEMS_CACHE_KEY),
+                AsyncStorage.getItem(MANUAL_RECENT_CACHE_KEY),
+            ]);
+            const mergedItems: Record<string, AuditItemData> = {};
+
+            // Aprovechar también el catálogo maestro cacheado de W2W si existe
+            try {
+                const chunksCountStr = await AsyncStorage.getItem(
+                    'w2w_items_master_01_chunks'
+                );
+                const chunksCount = chunksCountStr
+                    ? parseInt(chunksCountStr, 10)
+                    : 0;
+                if (chunksCount > 0) {
+                    const keys = Array.from(
+                        { length: chunksCount },
+                        (_, idx) => `w2w_items_master_01_chunk_${idx}`
+                    );
+                    const pairs = await AsyncStorage.multiGet(keys);
+                    pairs.forEach(([, raw]) => {
+                        if (!raw) return;
+                        const entries = JSON.parse(raw) as Array<
+                            [
+                                string,
+                                {
+                                    item_code: string;
+                                    description?: string;
+                                    bin_location?: string;
+                                    system_qty?: number;
+                                },
+                            ]
+                        >;
+                        entries.forEach(([k, v]) => {
+                            const code = String(v?.item_code || k)
+                                .trim()
+                                .toUpperCase();
+                            if (!code) return;
+                            mergedItems[code] = {
+                                item_code: code,
+                                description: v?.description || 'N/A',
+                                system_qty: Number(v?.system_qty ?? 0),
+                                system_bin: v?.bin_location,
+                            };
+                        });
+                    });
+                }
+            } catch {
+                // Ignorar si no existe caché W2W
+            }
+
+            if (itemsStr) {
+                const parsed = JSON.parse(itemsStr) as Record<
+                    string,
+                    AuditItemData
+                >;
+                Object.assign(mergedItems, parsed);
+            }
+            itemsCacheRef.current = mergedItems;
+
+            if (recentStr) {
+                const parsedRecent = JSON.parse(
+                    recentStr
+                ) as RecentAuditRecord[];
+                if (Array.isArray(parsedRecent) && parsedRecent.length > 0) {
+                    setRecentAudits((prev) =>
+                        prev.length > 0 ? prev : parsedRecent
+                    );
+                }
+            }
+        } catch {
+            // Ignorar errores de lectura de caché local
+        }
+    }, []);
+
+    const fetchRecentAudits = useCallback(async () => {
+        if (!isConnectedRef.current) return;
         try {
             const res = await client.get<RecentAuditRecord[]>(
                 '/api/express_audit/recordings'
             );
-            if (res.data) {
-                setRecentAudits(res.data.slice(0, 10));
+            if (Array.isArray(res.data)) {
+                const serverRecords = res.data.slice(0, 10);
+                setRecentAudits((prev) => {
+                    const pendingLocal = prev.filter((r) => r.offline);
+                    const merged = [...pendingLocal, ...serverRecords].slice(
+                        0,
+                        15
+                    );
+                    persistRecentCache(merged);
+                    return merged;
+                });
             }
         } catch (e) {
-            console.error('Error fetching recent audits:', e);
+            console.warn(
+                '[ManualCount] Error obteniendo registros recientes:',
+                e
+            );
         }
-    };
+    }, [persistRecentCache]);
 
     useEffect(() => {
-        fetchRecentAudits();
-    }, []);
+        loadLocalCaches().then(() => {
+            fetchRecentAudits();
+        });
+
+        const unsubscribeNet = NetInfo.addEventListener((state) => {
+            const nowConnected = Boolean(state.isConnected);
+            const wasOffline = !isConnectedRef.current;
+            isConnectedRef.current = nowConnected;
+            setIsConnected(nowConnected);
+            if (wasOffline && nowConnected) {
+                processQueue().finally(() => {
+                    fetchRecentAudits();
+                });
+            }
+        });
+
+        const handleSyncCompleted = () => {
+            setRecentAudits((prev) => {
+                const withoutOffline = prev.filter((r) => !r.offline);
+                persistRecentCache(withoutOffline);
+                return withoutOffline;
+            });
+            fetchRecentAudits();
+        };
+        eventEmitter.on(EVENTS.SYNC_COMPLETED, handleSyncCompleted);
+
+        return () => {
+            unsubscribeNet();
+            eventEmitter.off(EVENTS.SYNC_COMPLETED, handleSyncCompleted);
+        };
+    }, [loadLocalCaches, fetchRecentAudits, persistRecentCache]);
+
+    const resolveOfflineItem = (code: string) => {
+        const cached = itemsCacheRef.current[code];
+        if (cached) {
+            setItemData(cached);
+            setItemCode(cached.item_code);
+            Vibration.vibrate(70);
+            setTimeout(() => qtyRef.current?.focus(), 150);
+            return;
+        }
+        setItemData({
+            item_code: code,
+            description: 'SIN RED (VERIFICAR AL SINCRONIZAR)',
+            system_qty: 0,
+            offline: true,
+        });
+        setItemCode(code);
+        Vibration.vibrate(70);
+        setTimeout(() => qtyRef.current?.focus(), 150);
+    };
 
     const handleSearchItem = async (codeToSearch?: string) => {
         const code = (codeToSearch || itemCode || '').trim().toUpperCase();
         if (!code) return;
+
+        if (!isConnectedRef.current) {
+            resolveOfflineItem(code);
+            return;
+        }
 
         setLoading(true);
         try {
@@ -76,18 +261,26 @@ const ManualCount: React.FC = () => {
                 `/api/express_audit/find/${encodeURIComponent(code)}`
             );
             if (res.data) {
-                setItemData({
+                const resolved: AuditItemData = {
                     item_code: res.data.item_code,
                     description: res.data.description,
                     system_qty: res.data.system_qty,
                     system_bin: res.data.system_bin,
                     abc_code: res.data.abc_code,
-                });
-                setItemCode(res.data.item_code);
+                };
+                setItemData(resolved);
+                setItemCode(resolved.item_code);
+                cacheAuditItem(resolved);
                 Vibration.vibrate(70);
                 setTimeout(() => qtyRef.current?.focus(), 150);
             }
         } catch (e) {
+            const isNetworkDrop =
+                !isConnectedRef.current || (isAxiosError(e) && !e.response);
+            if (isNetworkDrop) {
+                resolveOfflineItem(code);
+                return;
+            }
             console.error(e);
             Vibration.vibrate([0, 150, 100, 150]);
             Alert.alert('No Encontrado', 'El ítem no existe en el maestro');
@@ -110,28 +303,75 @@ const ManualCount: React.FC = () => {
         setTimeout(() => binRef.current?.focus(), 150);
     };
 
+    const addLocalOfflineRecord = (payload: ManualSavePayload) => {
+        const localRecord: RecentAuditRecord = {
+            id: `offline_${Date.now()}`,
+            item_code: payload.item_code,
+            bin_location: payload.bin_location,
+            physical_qty: payload.physical_qty,
+            executed_date: payload.executed_date,
+            offline: true,
+        };
+        setRecentAudits((prev) => {
+            const next = [localRecord, ...prev].slice(0, 15);
+            persistRecentCache(next);
+            return next;
+        });
+    };
+
     const handleSave = async () => {
-        if (!binLocation || !itemCode || !physicalQty || !itemData) {
+        const qtyNum = parseInt(physicalQty, 10);
+        if (!binLocation.trim() || !itemCode.trim() || !itemData) {
             Alert.alert('Error', 'Complete todos los campos antes de guardar');
             return;
         }
+        if (isNaN(qtyNum) || qtyNum < 0) {
+            Alert.alert('Error', 'Ingrese una cantidad entera válida (>= 0)');
+            return;
+        }
+
+        const payload: ManualSavePayload = {
+            item_code: itemData.item_code,
+            item_description: itemData.description,
+            bin_location: binLocation.trim().toUpperCase(),
+            system_qty: itemData.system_qty,
+            physical_qty: qtyNum,
+            abc_code: itemData.abc_code,
+            executed_date: new Date().toISOString(),
+        };
 
         setIsSaving(true);
         try {
-            await client.post('/api/express_audit/save', {
-                item_code: itemData.item_code,
-                item_description: itemData.description,
-                bin_location: binLocation.toUpperCase(),
-                system_qty: itemData.system_qty,
-                physical_qty: parseInt(physicalQty, 10),
-                abc_code: itemData.abc_code,
-                executed_date: new Date().toISOString(),
-            });
+            if (!isConnectedRef.current) {
+                await queueRequest('/api/express_audit/save', 'post', payload);
+                eventEmitter.emit(EVENTS.SYNC_NEEDED);
+                addLocalOfflineRecord(payload);
+                Alert.alert(
+                    'Guardado Offline',
+                    'Sin conexión. El registro quedó en cola y se enviará automáticamente al recuperar la red.'
+                );
+                resetForm();
+                return;
+            }
+
+            await client.post('/api/express_audit/save', payload);
 
             Alert.alert('Éxito', 'Registro de auditoría guardado correctamente');
             resetForm();
             fetchRecentAudits();
         } catch (e) {
+            const isNetworkDrop =
+                !isConnectedRef.current || (isAxiosError(e) && !e.response);
+            if (isNetworkDrop) {
+                // client.ts ya encoló la petición fallida sin respuesta del servidor
+                addLocalOfflineRecord(payload);
+                Alert.alert(
+                    'Guardado Offline',
+                    'Se perdió la conexión. El registro quedó en cola y se enviará automáticamente al recuperar la red.'
+                );
+                resetForm();
+                return;
+            }
             console.error(e);
             Alert.alert('Error', 'No se pudo guardar la auditoría');
         } finally {
@@ -179,6 +419,20 @@ const ManualCount: React.FC = () => {
                     </TouchableOpacity>
                 </View>
 
+                {!isConnected && (
+                    <View style={styles.offlineBanner}>
+                        <Icon
+                            name="cloud-off-outline"
+                            size={16}
+                            color={fluent.colors.error}
+                        />
+                        <Text style={styles.offlineBannerText}>
+                            Sin conexión — Los registros se guardarán localmente
+                            y se enviarán al recuperar la red.
+                        </Text>
+                    </View>
+                )}
+
                 <View style={styles.card}>
                     <View style={styles.inputGroup}>
                         <Text style={styles.label}>Ubicación (BIN)</Text>
@@ -222,8 +476,32 @@ const ManualCount: React.FC = () => {
                                 }
                                 placeholder="Escanea o escribe SKU"
                                 autoCapitalize="characters"
+                                returnKeyType="search"
                                 onSubmitEditing={() => handleSearchItem()}
                             />
+                            <TouchableOpacity
+                                style={[
+                                    styles.searchIconButton,
+                                    (loading || !itemCode.trim()) &&
+                                        styles.searchIconButtonDisabled,
+                                ]}
+                                onPress={() => handleSearchItem()}
+                                disabled={loading || !itemCode.trim()}
+                                accessibilityLabel="Buscar ítem manualmente"
+                            >
+                                {loading ? (
+                                    <ActivityIndicator
+                                        size="small"
+                                        color={fluent.colors.white}
+                                    />
+                                ) : (
+                                    <Icon
+                                        name="magnify"
+                                        size={24}
+                                        color={fluent.colors.white}
+                                    />
+                                )}
+                            </TouchableOpacity>
                             <TouchableOpacity
                                 style={styles.scanIconButton}
                                 onPress={() => {
@@ -354,9 +632,25 @@ const ManualCount: React.FC = () => {
                         {recentAudits.map((audit) => (
                             <View key={audit.id} style={styles.auditItem}>
                                 <View style={styles.auditMain}>
-                                    <Text selectable style={styles.auditCode}>
-                                        {audit.item_code}
-                                    </Text>
+                                    <View style={styles.auditCodeRow}>
+                                        <Text
+                                            selectable
+                                            style={styles.auditCode}
+                                        >
+                                            {audit.item_code}
+                                        </Text>
+                                        {audit.offline && (
+                                            <View style={styles.offlineBadge}>
+                                                <Text
+                                                    style={
+                                                        styles.offlineBadgeText
+                                                    }
+                                                >
+                                                    PENDIENTE
+                                                </Text>
+                                            </View>
+                                        )}
+                                    </View>
                                     <Text selectable style={styles.auditBin}>
                                         {audit.bin_location}
                                     </Text>
@@ -410,6 +704,24 @@ const styles = StyleSheet.create({
         color: fluent.colors.error,
         letterSpacing: 0.5,
     },
+    offlineBanner: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        backgroundColor: fluent.colors.errorLight,
+        borderWidth: 1,
+        borderColor: fluent.colors.errorBorder,
+        borderRadius: fluent.radius.xs,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        marginBottom: 12,
+        gap: 8,
+    },
+    offlineBannerText: {
+        flex: 1,
+        fontSize: 12,
+        fontWeight: '600',
+        color: fluent.colors.error,
+    },
     card: {
         backgroundColor: fluent.colors.cardBg,
         borderRadius: fluent.radius.sm,
@@ -438,6 +750,22 @@ const styles = StyleSheet.create({
         fontSize: 15,
         color: fluent.colors.neutralPrimary,
         fontWeight: '600',
+    },
+    searchIconButton: {
+        padding: 9,
+        marginLeft: 8,
+        backgroundColor: fluent.colors.primary,
+        borderRadius: fluent.radius.xs,
+        borderWidth: 1,
+        borderColor: fluent.colors.primary,
+        justifyContent: 'center',
+        alignItems: 'center',
+        minWidth: 44,
+        minHeight: 44,
+    },
+    searchIconButtonDisabled: {
+        backgroundColor: fluent.colors.neutralTertiaryAlt,
+        borderColor: fluent.colors.neutralTertiaryAlt,
     },
     scanIconButton: {
         padding: 9,
@@ -570,6 +898,24 @@ const styles = StyleSheet.create({
         ...fluent.shadows.card,
     },
     auditMain: { flex: 1 },
+    auditCodeRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+    },
+    offlineBadge: {
+        backgroundColor: fluent.colors.warningLight,
+        borderWidth: 1,
+        borderColor: fluent.colors.warningBorder,
+        borderRadius: fluent.radius.xs,
+        paddingHorizontal: 5,
+        paddingVertical: 1,
+    },
+    offlineBadgeText: {
+        fontSize: 9,
+        fontWeight: '700',
+        color: fluent.colors.warningText,
+    },
     auditCode: {
         fontSize: 14,
         fontWeight: '600',
