@@ -233,9 +233,15 @@ client.interceptors.response.use(
                 }
             }
 
-            console.error(
-                `[API Error] ${error.response.status}: ${JSON.stringify(error.response.data)}`
-            );
+            if (error.response.status === 409) {
+                console.log(
+                    `[API Conflict 409]: ${JSON.stringify(error.response.data)}`
+                );
+            } else {
+                console.error(
+                    `[API Error] ${error.response.status}: ${JSON.stringify(error.response.data)}`
+                );
+            }
         }
         return Promise.reject(error);
     }

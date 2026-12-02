@@ -189,7 +189,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
                         msg =
                             'Demasiados intentos. Por favor, espera un minuto antes de reintentar.';
                     } else if (error.response.status === 401) {
-                        msg = 'Usuario o contraseña incorrectos.';
+                        msg =
+                            errData?.error ||
+                            'Usuario o PIN/contraseña incorrectos.';
                     } else if (error.response.status === 403) {
                         msg =
                             errData?.error ||

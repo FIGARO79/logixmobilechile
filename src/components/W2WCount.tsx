@@ -20,6 +20,7 @@ import {
     Vibration,
     Modal,
     AppState,
+    BackHandler,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { isAxiosError } from 'axios';
@@ -50,6 +51,8 @@ interface W2WStockroomsResponse {
     stockrooms?: string[];
     all_stockrooms?: string[];
     assigned_stockrooms?: string[];
+    assigned_zones?: string[];
+    allowed_bins_by_stockroom?: Record<string, string[]>;
     stages_by_stockroom?: Record<string, number>;
 }
 
@@ -112,6 +115,8 @@ export interface W2WCountProps {
 
 const W2W_STOCKROOM_KEY = 'w2w_stockroom';
 const W2W_STOCKROOMS_LIST_KEY = 'w2w_available_stockrooms';
+const W2W_ASSIGNED_ZONES_KEY = 'w2w_assigned_zones_cache';
+const W2W_ALLOWED_BINS_KEY = 'w2w_allowed_bins_cache';
 const MASTER_CHUNK_SIZE = 1000;
 const getMasterCacheKey = (stk: string) => `w2w_items_master_${stk}`;
 const getMasterChunksCountKey = (stk: string) => `w2w_items_master_${stk}_chunks`;
@@ -293,6 +298,19 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
     const [closedLocationsLocal, setClosedLocationsLocal] = useState<
         Record<string, { closedBy: string; closedAt: string }>
     >({});
+
+    // Bloquear botón atrás de Android mientras se está dentro de una ubicación abierta
+    useEffect(() => {
+        if (!locationModalOpen) return;
+        const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+            Alert.alert(
+                'Ubicación abierta',
+                `Debe cerrar la ubicación "${countedLocation}" antes de salir.`
+            );
+            return true;
+        });
+        return () => sub.remove();
+    }, [locationModalOpen, countedLocation]);
     const [itemCode, setItemCode] = useState('');
     const [description, setDescription] = useState('');
     const [binSys, setBinSys] = useState('');
@@ -312,6 +330,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         useState<DuplicateCountPrompt | null>(null);
     const [correctionModalData, setCorrectionModalData] =
         useState<DuplicateCountPrompt | null>(null);
+    const [correctionMode, setCorrectionMode] = useState<'overwrite' | 'add'>(
+        'overwrite'
+    );
     const [correctionQty, setCorrectionQty] = useState('');
 
     // Stage >= 2 Recounts List
@@ -327,6 +348,8 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
     const [recountModalQty, setRecountModalQty] = useState('');
     const recountMarksRef = useRef<Record<string, LocalRecountMark>>({});
     const recountRequestIdRef = useRef(0);
+    const assignedZonesRef = useRef<string[]>([]);
+    const allowedBinsByStockroomRef = useRef<Record<string, Set<string>>>({});
     // true cuando la etapa actual proviene de caché o servidor para la bodega
     // seleccionada (no del valor por defecto). Evita falsos "cambio de fase".
     const stageKnownRef = useRef(false);
@@ -624,6 +647,52 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
 
     // Fetch available stockrooms & stages
     const fetchStockrooms = useCallback(async () => {
+        const restoreOfflineZones = async () => {
+            try {
+                const [cachedZonesStr, cachedBinsStr, userStr] =
+                    await Promise.all([
+                        AsyncStorage.getItem(W2W_ASSIGNED_ZONES_KEY),
+                        AsyncStorage.getItem(W2W_ALLOWED_BINS_KEY),
+                        AsyncStorage.getItem('user'),
+                    ]);
+                if (cachedZonesStr) {
+                    const parsed = JSON.parse(cachedZonesStr) as string[];
+                    if (Array.isArray(parsed)) {
+                        assignedZonesRef.current = parsed
+                            .map((z) => String(z).trim().toUpperCase())
+                            .filter(Boolean);
+                    }
+                } else if (userStr) {
+                    const userObj = JSON.parse(userStr) as {
+                        assigned_zones?: string;
+                    };
+                    if (userObj?.assigned_zones) {
+                        assignedZonesRef.current = userObj.assigned_zones
+                            .split(',')
+                            .map((z) => z.trim().toUpperCase())
+                            .filter(Boolean);
+                    }
+                }
+                if (cachedBinsStr) {
+                    const parsedBins = JSON.parse(cachedBinsStr) as Record<
+                        string,
+                        string[]
+                    >;
+                    const nextMap: Record<string, Set<string>> = {};
+                    Object.entries(parsedBins).forEach(([stk, bins]) => {
+                        if (Array.isArray(bins)) {
+                            nextMap[stk.toUpperCase()] = new Set(
+                                bins.map((b) => String(b).trim().toUpperCase())
+                            );
+                        }
+                    });
+                    allowedBinsByStockroomRef.current = nextMap;
+                }
+            } catch {
+                // Ignorar error de lectura de caché de zonas
+            }
+        };
+
         if (!isConnectedRef.current) {
             const cachedList = await AsyncStorage.getItem(
                 W2W_STOCKROOMS_LIST_KEY
@@ -631,6 +700,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             if (cachedList) {
                 setAvailableStockrooms(JSON.parse(cachedList) as string[]);
             }
+            await restoreOfflineZones();
             return;
         }
         setLoadingStockrooms(true);
@@ -653,6 +723,36 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     JSON.stringify(list)
                 ).catch(() => {});
             }
+            if (Array.isArray(data.assigned_zones)) {
+                const zonesClean = data.assigned_zones
+                    .map((z) => String(z).trim().toUpperCase())
+                    .filter(Boolean);
+                assignedZonesRef.current = zonesClean;
+                AsyncStorage.setItem(
+                    W2W_ASSIGNED_ZONES_KEY,
+                    JSON.stringify(zonesClean)
+                ).catch(() => {});
+            }
+            if (
+                data.allowed_bins_by_stockroom &&
+                typeof data.allowed_bins_by_stockroom === 'object'
+            ) {
+                const nextMap: Record<string, Set<string>> = {};
+                Object.entries(data.allowed_bins_by_stockroom).forEach(
+                    ([stk, bins]) => {
+                        if (Array.isArray(bins)) {
+                            nextMap[stk.toUpperCase()] = new Set(
+                                bins.map((b) => String(b).trim().toUpperCase())
+                            );
+                        }
+                    }
+                );
+                allowedBinsByStockroomRef.current = nextMap;
+                AsyncStorage.setItem(
+                    W2W_ALLOWED_BINS_KEY,
+                    JSON.stringify(data.allowed_bins_by_stockroom)
+                ).catch(() => {});
+            }
             if (
                 data.stages_by_stockroom &&
                 typeof data.stages_by_stockroom === 'object'
@@ -667,6 +767,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             if (cachedList) {
                 setAvailableStockrooms(JSON.parse(cachedList) as string[]);
             }
+            await restoreOfflineZones();
         } finally {
             setLoadingStockrooms(false);
         }
@@ -1557,16 +1658,41 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             return;
         }
 
-        const localClosed = closedLocationsLocal[locClean];
-        if (localClosed) {
+        const blockIfLocallyClosed = () => {
+            const localClosed = closedLocationsLocal[locClean];
+            if (!localClosed) return false;
             Alert.alert(
                 'Ubicación Cerrada',
                 `La ubicación "${locClean}" ya fue cerrada en esta fase. No se puede volver a ingresar para evitar duplicados.`
             );
             setCountedLocation('');
             locationInputRef.current?.focus();
-            return;
-        }
+            return true;
+        };
+
+        const blockIfAisleNotAllowedOffline = () => {
+            const allowedZones = assignedZonesRef.current;
+            if (!allowedZones || allowedZones.length === 0) return false;
+            const stkKey = (stockroomRef.current || '01').toUpperCase();
+            const allowedBins = allowedBinsByStockroomRef.current[stkKey];
+            const inAllowedBins = allowedBins
+                ? allowedBins.has(locClean)
+                : false;
+            const matchesPrefix = allowedZones.some((z) =>
+                locClean.startsWith(z)
+            );
+            if (!inAllowedBins && !matchesPrefix) {
+                Vibration.vibrate([0, 120, 60, 120]);
+                Alert.alert(
+                    'Ubicación no permitida',
+                    `Bin "${locClean}" corresponde a pasillo no asignado (Pasillos autorizados: ${allowedZones.join(', ')}).`
+                );
+                setCountedLocation('');
+                locationInputRef.current?.focus();
+                return true;
+            }
+            return false;
+        };
 
         if (isConnectedRef.current) {
             setCheckingLocation(true);
@@ -1607,14 +1733,28 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     locationInputRef.current?.focus();
                     return;
                 }
+                // Si el servidor indica que la ubicación está abierta (p. ej. fue reabierta en web),
+                // limpiar cualquier marca local previa de cierre.
+                if (closedLocationsLocal[locClean]) {
+                    setClosedLocationsLocal((prev) => {
+                        const next = { ...prev };
+                        delete next[locClean];
+                        return next;
+                    });
+                }
             } catch (err) {
                 console.warn(
-                    '[W2W] Error verificando estado de ubicación (continuando):',
+                    '[W2W] Error verificando estado de ubicación (usando respaldo local):',
                     err
                 );
+                if (blockIfAisleNotAllowedOffline()) return;
+                if (blockIfLocallyClosed()) return;
             } finally {
                 setCheckingLocation(false);
             }
+        } else {
+            if (blockIfAisleNotAllowedOffline()) return;
+            if (blockIfLocallyClosed()) return;
         }
 
         setCountedLocation(locClean);
@@ -1786,6 +1926,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     description || existingCount.description || 'N/A',
                 bin_location_system:
                     binSys || existingCount.bin_location_system || 'N/A',
+                attempted_qty: qtyNum,
             });
             return;
         }
@@ -1923,14 +2064,27 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
     // Confirm Overwrite Correction from Modal 2
     const handleConfirmCorrection = async () => {
         if (!correctionModalData) return;
-        const newQty = parseInt(correctionQty, 10);
-        if (isNaN(newQty) || newQty < 0) {
+        const inputQty = parseInt(correctionQty, 10);
+        if (correctionMode === 'add') {
+            if (isNaN(inputQty) || inputQty <= 0) {
+                Alert.alert(
+                    'Validación',
+                    'Ingrese una cantidad entera mayor a 0 para sumar.'
+                );
+                return;
+            }
+        } else if (isNaN(inputQty) || inputQty < 0) {
             Alert.alert(
                 'Validación',
                 'Ingrese una cantidad entera válida (>= 0).'
             );
             return;
         }
+
+        const newQty =
+            correctionMode === 'add'
+                ? correctionModalData.previous_qty + inputQty
+                : inputQty;
 
         const currentSessionId = activeSessionId || activeSessionIdRef.current;
         if (!currentSessionId) {
@@ -1946,16 +2100,20 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         const { item_code, counted_location, description: desc, bin_location_system } =
             correctionModalData;
 
+        const isAddMode = correctionMode === 'add';
         const payload = {
             session_id: currentSessionId,
             stockroom: stockroom || '01',
             item_code,
-            counted_qty: newQty,
+            // En modo suma se envía el delta (inputQty) con add_to_existing=true
+            // para que el backend sume al registro propio o cree uno nuevo si el previo es de otro operador.
+            counted_qty: isAddMode ? inputQty : newQty,
             counted_location,
             description: desc || 'N/A',
             bin_location_system: bin_location_system || 'N/A',
             timestamp: nowIso,
-            overwrite: true,
+            overwrite: !isAddMode,
+            add_to_existing: isAddMode,
             stage: stageRef.current,
         };
 
@@ -1970,10 +2128,10 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
             stage: stageRef.current,
         };
 
-        const finishCorrection = () => {
+        const finishCorrection = (finalQty: number = newQty) => {
             // En fase >= 2 reflejar la corrección en la lista de reconteo
             if (stageRef.current >= 2) {
-                markItemRecounted(bin_location_system, item_code, newQty);
+                markItemRecounted(bin_location_system, item_code, finalQty);
             }
             setCorrectionModalData(null);
             setCorrectionQty('');
@@ -1991,7 +2149,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 eventEmitter.emit(EVENTS.SYNC_NEEDED);
                 Vibration.vibrate([0, 80, 40, 80]);
                 recordLocalCount(stockroom || '01', countRecord, true);
-                finishCorrection();
+                finishCorrection(newQty);
             } finally {
                 setIsSaving(false);
             }
@@ -2001,9 +2159,17 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
         try {
             const res = await client.post('/api/w2w/save_count', payload);
             if (res.status === 200 || res.status === 201) {
+                const resolvedTotal =
+                    typeof res.data?.total_qty === 'number'
+                        ? res.data.total_qty
+                        : newQty;
                 Vibration.vibrate([0, 100, 50, 100]);
-                recordLocalCount(stockroom || '01', countRecord, false);
-                finishCorrection();
+                recordLocalCount(
+                    stockroom || '01',
+                    { ...countRecord, counted_qty: resolvedTotal },
+                    false
+                );
+                finishCorrection(resolvedTotal);
                 fetchSummary();
                 if (stageRef.current >= 2) fetchRecounts();
             }
@@ -2872,129 +3038,92 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     </View>
                 ) : (
                     <>
-                        {/* Paso 1: Ventana para Escanear o Ingresar Ubicación (BIN) */}
-                        <View style={styles.card}>
-                            <View style={styles.inputGroup}>
-                                <Text style={styles.label}>
-                                    ESCANEAR O INGRESAR UBICACIÓN (BIN) *
-                                </Text>
-                                <View style={styles.inputRow}>
-                                    <TextInput
-                                        ref={locationInputRef}
-                                        style={styles.inputBin}
-                                        value={countedLocation}
-                                        onChangeText={(val) =>
-                                            setCountedLocation(
-                                                val.toUpperCase()
-                                            )
-                                        }
-                                        placeholder="Escanee o escriba la ubicación"
-                                        autoCapitalize="characters"
-                                        returnKeyType="go"
-                                        onSubmitEditing={() =>
-                                            handleEnterLocation()
-                                        }
-                                    />
-                                    <TouchableOpacity
-                                        style={styles.scanIconButton}
-                                        onPress={() => {
-                                            setScanTarget('location');
-                                            setScannerOpen(true);
-                                        }}
-                                        disabled={checkingLocation}
-                                    >
-                                        <Icon
-                                            name="barcode-scan"
-                                            size={24}
-                                            color={fluent.colors.neutralPrimary}
+                        {!locationModalOpen ? (
+                            /* Paso 1: Pantalla para Escanear o Ingresar Ubicación (BIN) */
+                            <View style={styles.card}>
+                                <View style={styles.inputGroup}>
+                                    <Text style={styles.label}>
+                                        ESCANEAR O INGRESAR UBICACIÓN (BIN) *
+                                    </Text>
+                                    <View style={styles.inputRow}>
+                                        <TextInput
+                                            ref={locationInputRef}
+                                            style={styles.inputBin}
+                                            value={countedLocation}
+                                            onChangeText={(val) =>
+                                                setCountedLocation(
+                                                    val.toUpperCase()
+                                                )
+                                            }
+                                            placeholder="Escanee o escriba la ubicación"
+                                            autoCapitalize="characters"
+                                            returnKeyType="go"
+                                            onSubmitEditing={() =>
+                                                handleEnterLocation()
+                                            }
                                         />
-                                    </TouchableOpacity>
-                                </View>
-                            </View>
-
-                            <TouchableOpacity
-                                style={[
-                                    styles.saveButton,
-                                    checkingLocation &&
-                                        styles.saveButtonDisabled,
-                                ]}
-                                onPress={() => handleEnterLocation()}
-                                disabled={checkingLocation}
-                            >
-                                {checkingLocation ? (
-                                    <ActivityIndicator
-                                        size="small"
-                                        color="#fff"
-                                    />
-                                ) : (
-                                    <>
-                                        <Icon
-                                            name="map-marker-check-outline"
-                                            size={22}
-                                            color="#fff"
-                                        />
-                                        <Text style={styles.saveButtonText}>
-                                            INGRESAR A UBICACIÓN
-                                        </Text>
-                                    </>
-                                )}
-                            </TouchableOpacity>
-                        </View>
-
-                        {/* Paso 2: Modal de Escaneo de Ítem, Cantidad y Cierre de Ubicación */}
-                        <Modal
-                            visible={locationModalOpen}
-                            transparent
-                            animationType="slide"
-                            onRequestClose={() => {
-                                if (!isSaving && !closingLocation) {
-                                    setLocationModalOpen(false);
-                                }
-                            }}
-                        >
-                            <View style={styles.modalOverlay}>
-                                <View style={styles.locationModalCard}>
-                                    <View style={styles.locationModalHeader}>
-                                        <View style={styles.locationModalBadge}>
-                                            <Icon
-                                                name="map-marker"
-                                                size={18}
-                                                color={fluent.colors.primary}
-                                            />
-                                            <Text
-                                                style={
-                                                    styles.locationModalTitle
-                                                }
-                                            >
-                                                UBICACIÓN: {countedLocation}
-                                            </Text>
-                                        </View>
                                         <TouchableOpacity
+                                            style={styles.scanIconButton}
                                             onPress={() => {
-                                                if (
-                                                    !isSaving &&
-                                                    !closingLocation
-                                                ) {
-                                                    setLocationModalOpen(false);
-                                                }
+                                                setScanTarget('location');
+                                                setScannerOpen(true);
                                             }}
-                                            style={styles.modalCloseIconBtn}
+                                            disabled={checkingLocation}
                                         >
                                             <Icon
-                                                name="close"
-                                                size={22}
+                                                name="barcode-scan"
+                                                size={24}
                                                 color={
-                                                    fluent.colors
-                                                        .neutralSecondary
+                                                    fluent.colors.neutralPrimary
                                                 }
                                             />
                                         </TouchableOpacity>
                                     </View>
+                                </View>
 
-                                    <ScrollView
-                                        keyboardShouldPersistTaps="handled"
-                                        showsVerticalScrollIndicator={false}
-                                    >
+                                <TouchableOpacity
+                                    style={[
+                                        styles.saveButton,
+                                        checkingLocation &&
+                                            styles.saveButtonDisabled,
+                                    ]}
+                                    onPress={() => handleEnterLocation()}
+                                    disabled={checkingLocation}
+                                >
+                                    {checkingLocation ? (
+                                        <ActivityIndicator
+                                            size="small"
+                                            color="#fff"
+                                        />
+                                    ) : (
+                                        <>
+                                            <Icon
+                                                name="map-marker-check-outline"
+                                                size={22}
+                                                color="#fff"
+                                            />
+                                            <Text style={styles.saveButtonText}>
+                                                INGRESAR A UBICACIÓN
+                                            </Text>
+                                        </>
+                                    )}
+                                </TouchableOpacity>
+                            </View>
+                        ) : (
+                            /* Paso 2: Pantalla de Escaneo de Ítem, Cantidad y Cierre de Ubicación */
+                            <View style={styles.card}>
+                                <View style={styles.locationModalHeader}>
+                                    <View style={styles.locationModalBadge}>
+                                        <Icon
+                                            name="map-marker"
+                                            size={18}
+                                            color={fluent.colors.primary}
+                                        />
+                                        <Text style={styles.locationModalTitle}>
+                                            UBICACIÓN: {countedLocation}
+                                        </Text>
+                                    </View>
+                                </View>
                                         {/* 1. Código de Producto (SKU / EAN) */}
                                         <View style={styles.inputGroup}>
                                             <Text style={styles.label}>
@@ -3245,80 +3374,106 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                                     </Text>
                                                 </>
                                             )}
-                                        </TouchableOpacity>
-                                    </ScrollView>
+                                    </TouchableOpacity>
                                 </View>
-                            </View>
-                        </Modal>
+                            )}
 
-                        {/* Historial Reciente de la Sesión Móvil */}
-                        {recentCounts.length > 0 && (
-                            <View style={styles.historyCard}>
-                                <Text style={styles.historyTitle}>
-                                    Últimos Registros Guardados (
-                                    {recentCounts.length})
-                                </Text>
-                                {recentCounts.map((c) => (
-                                    <View key={c.id} style={styles.historyRow}>
-                                        <View style={styles.flexOne}>
-                                            <View
-                                                style={styles.historySkuRow}
-                                            >
-                                                <Text
-                                                    selectable
-                                                    style={styles.historySku}
-                                                >
-                                                    {c.item_code}
-                                                </Text>
+                        {/* Ítems Escaneados en Ubicación (solo visible al entrar a la ubicación) */}
+                        {locationModalOpen &&
+                            (() => {
+                                const currentLoc = countedLocation
+                                    .trim()
+                                    .toUpperCase();
+                                const displayedCounts = recentCounts.filter(
+                                    (c) =>
+                                        c.counted_location
+                                            .trim()
+                                            .toUpperCase() === currentLoc
+                                );
+
+                                return (
+                                    <View style={styles.historyCard}>
+                                        <Text style={styles.historyTitle}>
+                                            Ítems Escaneados en {currentLoc} (
+                                            {displayedCounts.length})
+                                        </Text>
+                                        {displayedCounts.length === 0 ? (
+                                            <Text style={styles.historyDesc}>
+                                                Aún no hay ítems escaneados en
+                                                esta ubicación.
+                                            </Text>
+                                        ) : (
+                                            displayedCounts.map((c) => (
                                                 <View
-                                                    style={
-                                                        styles.historyLocationBadge
-                                                    }
+                                                    key={c.id}
+                                                    style={styles.historyRow}
                                                 >
-                                                    <Text
-                                                        selectable
-                                                        style={
-                                                            styles.historyLocationText
-                                                        }
-                                                    >
-                                                        {c.counted_location}
-                                                    </Text>
-                                                </View>
-                                                {c.offline && (
                                                     <View
-                                                        style={
-                                                            styles.offlineBadge
-                                                        }
+                                                        style={styles.flexOne}
+                                                    >
+                                                        <View
+                                                            style={
+                                                                styles.historySkuRow
+                                                            }
+                                                        >
+                                                            <Text
+                                                                selectable
+                                                                style={
+                                                                    styles.historySku
+                                                                }
+                                                            >
+                                                                {c.item_code}
+                                                            </Text>
+                                                            {c.offline && (
+                                                                <View
+                                                                    style={
+                                                                        styles.offlineBadge
+                                                                    }
+                                                                >
+                                                                    <Text
+                                                                        style={
+                                                                            styles.offlineBadgeText
+                                                                        }
+                                                                    >
+                                                                        COLA
+                                                                        OFFLINE
+                                                                    </Text>
+                                                                </View>
+                                                            )}
+                                                        </View>
+                                                        <Text
+                                                            style={
+                                                                styles.historyDesc
+                                                            }
+                                                            numberOfLines={1}
+                                                        >
+                                                            {c.description}
+                                                        </Text>
+                                                    </View>
+                                                    <View
+                                                        style={styles.alignEnd}
                                                     >
                                                         <Text
                                                             style={
-                                                                styles.offlineBadgeText
+                                                                styles.historyQty
                                                             }
                                                         >
-                                                            COLA OFFLINE
+                                                            {c.counted_qty} uds
+                                                        </Text>
+                                                        <Text
+                                                            style={
+                                                                styles.historyTime
+                                                            }
+                                                        >
+                                                            {c.time}
                                                         </Text>
                                                     </View>
-                                                )}
-                                            </View>
-                                            <Text
-                                                style={styles.historyDesc}
-                                                numberOfLines={1}
-                                            >
-                                                {c.description}
-                                            </Text>
-                                        </View>
-                                        <View style={styles.alignEnd}>
-                                            <Text style={styles.historyQty}>
-                                                {c.counted_qty} uds
-                                            </Text>
-                                            <Text style={styles.historyTime}>
-                                                {c.time}
-                                            </Text>
-                                        </View>
+                                                </View>
+                                            ))
+                                        )}
                                     </View>
-                                ))}
-                            </View>
-                        )}
+                                );
+                            })()}
                     </>
                 )}
                     </ScrollView>
@@ -3523,13 +3678,16 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                 </Text>
                             </View>
                             <TouchableOpacity
+                                style={styles.dupCloseBtn}
+                                hitSlop={{
+                                    top: 8,
+                                    bottom: 8,
+                                    left: 8,
+                                    right: 8,
+                                }}
                                 onPress={() => setDuplicatePrompt(null)}
                             >
-                                <Icon
-                                    name="close"
-                                    size={20}
-                                    color={fluent.colors.neutralSecondary}
-                                />
+                                <Icon name="close" size={22} color="#b91c1c" />
                             </TouchableOpacity>
                         </View>
                         <Text style={styles.dupBodyText}>
@@ -3558,15 +3716,28 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                             </Text>
                         </View>
                         <Text style={styles.dupQuestionText}>
-                            ¿Deseas corregir y reemplazar el conteo anterior?
+                            ¿Deseas sumar al conteo anterior o corregir el
+                            total?
                         </Text>
                         <View style={styles.dupActionsRow}>
                             <TouchableOpacity
-                                style={styles.dupCancelBtn}
-                                onPress={() => setDuplicatePrompt(null)}
+                                style={styles.dupAddBtn}
+                                onPress={() => {
+                                    if (!duplicatePrompt) return;
+                                    const data = duplicatePrompt;
+                                    setDuplicatePrompt(null);
+                                    setCorrectionMode('add');
+                                    setCorrectionQty(
+                                        data.attempted_qty !== undefined &&
+                                            data.attempted_qty > 0
+                                            ? String(data.attempted_qty)
+                                            : ''
+                                    );
+                                    setCorrectionModalData(data);
+                                }}
                             >
-                                <Text style={styles.dupCancelBtnText}>
-                                    Cancelar
+                                <Text style={styles.dupConfirmBtnText}>
+                                    Sumar
                                 </Text>
                             </TouchableOpacity>
                             <TouchableOpacity
@@ -3575,6 +3746,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                     if (!duplicatePrompt) return;
                                     const data = duplicatePrompt;
                                     setDuplicatePrompt(null);
+                                    setCorrectionMode('overwrite');
                                     setCorrectionQty(
                                         String(
                                             data.attempted_qty ??
@@ -3593,7 +3765,7 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                 </View>
             </Modal>
 
-            {/* Modal 2: Corregir y Sobrescribir Cantidad Total */}
+            {/* Modal 2: Sumar o Corregir (Sobrescribir) Cantidad Total */}
             <Modal
                 visible={correctionModalData !== null}
                 transparent
@@ -3604,17 +3776,22 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                     <View style={styles.modalCard}>
                         <View style={styles.modalHeader}>
                             <Text selectable style={styles.modalTitle}>
-                                Corregir Conteo —{' '}
-                                {correctionModalData?.item_code}
+                                {correctionMode === 'add'
+                                    ? 'Sumar al Conteo'
+                                    : 'Corregir Conteo'}{' '}
+                                — {correctionModalData?.item_code}
                             </Text>
                             <TouchableOpacity
+                                style={styles.dupCloseBtn}
+                                hitSlop={{
+                                    top: 8,
+                                    bottom: 8,
+                                    left: 8,
+                                    right: 8,
+                                }}
                                 onPress={() => setCorrectionModalData(null)}
                             >
-                                <Icon
-                                    name="close"
-                                    size={20}
-                                    color={fluent.colors.neutralSecondary}
-                                />
+                                <Icon name="close" size={22} color="#b91c1c" />
                             </TouchableOpacity>
                         </View>
                         <Text style={styles.recountModalDesc} numberOfLines={2}>
@@ -3630,7 +3807,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                             </Text>
                         </View>
                         <Text style={styles.label}>
-                            NUEVA CANTIDAD TOTAL (SOBRESCRIBIR) *
+                            {correctionMode === 'add'
+                                ? 'CANTIDAD A SUMAR *'
+                                : 'NUEVA CANTIDAD TOTAL (SOBRESCRIBIR) *'}
                         </Text>
                         <TextInput
                             style={styles.recountModalInput}
@@ -3642,6 +3821,20 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                             autoFocus
                             onSubmitEditing={handleConfirmCorrection}
                         />
+                        {correctionMode === 'add' && correctionModalData && (
+                            <View style={styles.dupSumPreviewBox}>
+                                <Text style={styles.dupSumPreviewLabel}>
+                                    Nuevo total resultante:
+                                </Text>
+                                <Text style={styles.dupSumPreviewValue}>
+                                    {correctionModalData.previous_qty +
+                                        (parseInt(correctionQty, 10) > 0
+                                            ? parseInt(correctionQty, 10)
+                                            : 0)}{' '}
+                                    uds
+                                </Text>
+                            </View>
+                        )}
                         <View style={styles.dupActionsRow}>
                             <TouchableOpacity
                                 style={styles.dupCancelBtn}
@@ -3654,7 +3847,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                             </TouchableOpacity>
                             <TouchableOpacity
                                 style={[
-                                    styles.dupConfirmBtn,
+                                    correctionMode === 'add'
+                                        ? styles.dupAddBtn
+                                        : styles.dupConfirmBtn,
                                     isSaving && styles.saveButtonDisabled,
                                 ]}
                                 onPress={handleConfirmCorrection}
@@ -3667,7 +3862,9 @@ export const W2WCount: React.FC<W2WCountProps> = ({ navigation }) => {
                                     />
                                 ) : (
                                     <Text style={styles.dupConfirmBtnText}>
-                                        Sobrescribir Total
+                                        {correctionMode === 'add'
+                                            ? 'Sumar al Total'
+                                            : 'Sobrescribir Total'}
                                     </Text>
                                 )}
                             </TouchableOpacity>
@@ -4709,6 +4906,46 @@ const styles = StyleSheet.create({
         fontSize: 13,
         fontWeight: '600',
         color: fluent.colors.neutralSecondary,
+    },
+    dupCloseBtn: {
+        width: 34,
+        height: 34,
+        borderRadius: 17,
+        backgroundColor: '#fee2e2',
+        borderWidth: 1,
+        borderColor: '#fca5a5',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    dupAddBtn: {
+        flex: 1,
+        paddingVertical: 11,
+        borderRadius: fluent.radius.xs,
+        backgroundColor: '#15803d',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    dupSumPreviewBox: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        backgroundColor: '#f0fdf4',
+        borderWidth: 1,
+        borderColor: '#bbf7d0',
+        borderRadius: fluent.radius.xs,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        marginBottom: 12,
+    },
+    dupSumPreviewLabel: {
+        fontSize: 12,
+        fontWeight: '600',
+        color: '#166534',
+    },
+    dupSumPreviewValue: {
+        fontSize: 15,
+        fontWeight: '700',
+        color: '#15803d',
     },
     dupConfirmBtn: {
         flex: 1,
